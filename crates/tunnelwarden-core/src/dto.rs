@@ -19,6 +19,54 @@ pub struct RuntimeTunnel {
     pub last_error: Option<String>,
     /// Unix milliseconds derived from the monotonic retry deadline.
     pub next_retry_at: Option<u64>,
+    pub retry_attempts: u32,
+    pub diagnostics: Option<TunnelDiagnostics>,
+    pub last_fault: Option<TunnelFault>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelDiagnostics {
+    pub connection_id: String,
+    pub connection_uptime_seconds: u64,
+    pub last_response_ago_seconds: Option<u64>,
+    pub last_rtt_ms: Option<u64>,
+    pub consecutive_failures: u32,
+    pub probe_error: Option<String>,
+    pub pending_requests: u64,
+    pub active_streams: u64,
+    pub requests_started: u64,
+    pub requests_failed_or_cancelled: u64,
+    pub sent_bytes: String,
+    pub received_bytes: String,
+}
+
+impl TunnelDiagnostics {
+    pub(crate) fn capture(session: &oryxis_ssh::ForwardSession) -> Option<Self> {
+        let health = session.health()?;
+        let activity = session.activity();
+        let (sent, received) = session.traffic_bytes();
+        Some(Self {
+            connection_id: health.connection_id.to_string(),
+            connection_uptime_seconds: health.uptime_seconds,
+            last_response_ago_seconds: health.last_response_ago_seconds,
+            last_rtt_ms: health.last_rtt_ms,
+            consecutive_failures: health.consecutive_failures,
+            probe_error: health.terminal_error.or(health.last_probe_error),
+            pending_requests: activity.pending_requests,
+            active_streams: activity.active_streams,
+            requests_started: activity.requests_started,
+            requests_failed_or_cancelled: activity.requests_failed_or_cancelled,
+            sent_bytes: sent.to_string(),
+            received_bytes: received.to_string(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelFault {
+    pub timestamp: String,
+    pub reason: String,
+    pub diagnostics: Option<TunnelDiagnostics>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +162,12 @@ pub struct LogEntry {
     pub level: String,
     pub tunnel_id: Option<Uuid>,
     pub message: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LogFilter {

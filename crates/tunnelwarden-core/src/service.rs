@@ -33,6 +33,19 @@ pub struct AppService {
 }
 impl AppService {
     pub fn new(store: Arc<ConfigStore>, secrets: Arc<dyn SecretStore>) -> Arc<Self> {
+        let logs = Arc::new(LogBook::open(
+            store
+                .path()
+                .with_file_name("diagnostics")
+                .join("events.jsonl"),
+        ));
+        Self::with_logs(store, secrets, logs)
+    }
+    pub fn with_logs(
+        store: Arc<ConfigStore>,
+        secrets: Arc<dyn SecretStore>,
+        logs: Arc<LogBook>,
+    ) -> Arc<Self> {
         let telemetry_origin = std::time::Instant::now();
         let config = store.snapshot();
         let prompts = Arc::new(PromptBroker::new(store.clone()));
@@ -46,7 +59,6 @@ impl AppService {
             config.tunnels,
             config.settings.auto_reconnect,
         );
-        let logs = Arc::new(LogBook::default());
         let mut updates = runtime.subscribe();
         let weak_logs = Arc::downgrade(&logs);
         tokio::spawn(async move {
@@ -250,15 +262,36 @@ impl AppService {
         }
     }
     pub fn diagnostic_report(&self) -> Result<String, String> {
-        // Deliberately no configuration, identity files, credentials or key cache.
-        let entries = self.logs.get(None);
+        // Explicit configuration allowlist only; never identity files,
+        // credentials, known-host key material or the unlocked key cache.
+        let (entries, journal_issues) = self.logs.archive();
+        let config = self.store.snapshot();
+        let hosts: Vec<_> = config
+            .hosts
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                "id": h.id, "keepalive_seconds": h.keepalive_interval, "jump_chain": h.jump_chain,
+                    })
+            })
+            .collect();
+        let rules: Vec<_> = config.tunnels.iter().map(|r| serde_json::json!({
+            "id": r.id, "host_id": r.host_id, "kind": r.kind,
+            "listen_address": r.listen_host, "listen_port": r.listen_port,
+            "target_host": r.target_host, "target_port": r.target_port, "auto_start": r.auto_start,
+        })).collect();
         let report = serde_json::json!({
+            "schema_version": 2, "session_id": self.logs.session_id(),
+            "process_uptime_seconds": self.telemetry_origin.elapsed().as_secs(),
             "application": "TunnelWarden", "version": env!("CARGO_PKG_VERSION"),
             "oryxis_commit": "16ad2af83b424780ff60b6420a6c20a3b30c7143",
             "created_at": chrono::Utc::now().to_rfc3339(),
             "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
             "reachability": "Established forwarding does not establish external/public reachability",
             "runtime": self.runtime.snapshot(),
+            "auto_reconnect": config.settings.auto_reconnect,
+            "hosts": hosts, "rules": rules,
+            "journal": {"max_files": crate::journal::LOG_FILES, "max_file_bytes": crate::journal::MAX_LOG_BYTES, "issues": journal_issues},
             "errors": entries.iter().filter(|e| e.level == "error").collect::<Vec<_>>(),
             "recent_activity": entries,
         });
@@ -470,6 +503,7 @@ impl AppService {
     }
     pub async fn restart_tunnel(&self, id: Uuid) -> Result<(), String> {
         let _serial = self.mutations.lock().await;
+        tracing::info!(tunnel_id = %id, stage = "user_action", "User requested tunnel restart");
         self.runtime.restart(id).await
     }
     pub async fn set_settings(&self, settings: Settings) -> Result<(), String> {

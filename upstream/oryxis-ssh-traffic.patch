@@ -705,8 +705,8 @@
 +<https://www.gnu.org/licenses/>.
 --- a/PROVENANCE.md
 +++ b/PROVENANCE.md
-@@ -0,0 +1,32 @@
-+# Pinned Oryxis SSH with passive traffic accounting
+@@ -0,0 +1,63 @@
++# Pinned Oryxis SSH with forwarding diagnostics
 +
 +Source: https://github.com/wilsonglasser/oryxis
 +Commit: `16ad2af83b424780ff60b6420a6c20a3b30c7143`
@@ -738,15 +738,47 @@
 +including these additions. `python scripts/verify-vendor.py` verifies that diff
 +against Cargo's pinned git checkout; use --write only when reviewing a change.
 +The traffic adapter retains its inline unit tests for payload accounting.
++
++## 2026-11-30: v0.2.5 standalone-forward health
++
++The SHA remains unchanged. The following narrowly scoped adaptations are
++required to diagnose and recover stale long-lived standalone tunnels:
++
++- `engine/forward_health.rs`: adapt `engine/net_quality.rs::spawn_quality_probe`
++  and `engine/transport.rs` ownership to shared standalone forwards. Reuse
++  Oryxis `NetQuality` and the same SSH ping, with a 15-second interval,
++  10-second deadline covering the lock and reply, and three consecutive
++  timeouts before unhealthy is latched. Transport errors fail immediately.
++  Timer sleep avoids catch-up failures after suspend. The application still
++  owns the original liveness sweep and retry ladder.
++- `engine/forwarding.rs`: keep original routing, sharing and byte bridges;
++  observe listener completion; bound channel/SOCKS/target setup and remote
++  request/cancellation at 15 seconds; observe cancellation during setup.
++  Unconfirmed remote registration/release retires the shared connection
++  because the server bind is uncertain. Individual destination failures do
++  not invalidate SSH. Propagate diagnostic spans through spawned tasks.
++- `engine/connect.rs`, `engine/session.rs`, `engine/mod.rs`: attach one shared
++  health owner to standalone connections and expose diagnostic snapshots;
++  add transport/authentication phase events. Callback forwards retain their
++  existing owning transport and have no additional health task.
++- `engine/traffic.rs`: add passive pending/active/completed request counters
++  using RAII, without changing stream buffering or byte flow.
++
++`crates/tunnelwarden-tests` exercises the public APIs and existing app runtime
++against an in-process SSH server and a controllable loopback blackhole proxy.
++The test-only server setup/key come from the same pinned Oryxis test harness.
++The reviewed diff is still `upstream/oryxis-ssh-traffic.patch` for compatibility
++with the existing provenance verifier; it now includes the changes above.
 --- a/src/engine/connect.rs
 +++ b/src/engine/connect.rs
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,6 @@
 +// Modified 2026-09-30 for TunnelWarden: thread passive payload counters.
++// Modified 2026-11-30: standalone connection health and phase diagnostics.
 +// Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143, crates/oryxis-ssh/src/engine/connect.rs
  use super::*;
  
  impl SshEngine {
-@@ -275,6 +277,7 @@
+@@ -275,6 +278,7 @@
          // doesn't linger. Independent of any client process, so it works
          // uniformly for blocking viewers (xfreerdp) and handoff launchers
          // (`open rdp://`, remmina) alike.
@@ -754,7 +786,7 @@
          let task = spawn_autoclose_local_forward_task(
              listener,
              Arc::clone(&shared),
-@@ -284,6 +287,7 @@
+@@ -284,6 +288,7 @@
              cancel_rx,
              Arc::clone(&cancel_tx),
              AutoClose::on_idle(RD_TUNNEL_IDLE_GRACE),
@@ -762,38 +794,271 @@
          );
          tracing::info!(
              "forward(-L ephemeral) 127.0.0.1:{} -> {}:{} up",
-@@ -291,6 +295,7 @@
+@@ -291,6 +296,8 @@
          );
          Ok((
              ForwardSession {
++                health: None,
 +                traffic,
                  handle: shared,
                  cancel_tx,
                  _tasks: vec![task],
+@@ -321,11 +328,22 @@
+     ) -> Result<ForwardConn, SshError> {
+         let routes: RemoteRouteMap = Arc::default();
+         self.remote_routes = Some(Arc::clone(&routes));
+-        let mut handle = self.establish_transport(connection, resolver).await?;
++        use tracing::Instrument;
++        let start = std::time::Instant::now();
++        tracing::info!(stage = "transport", jump_hops = connection.jump_chain.len(), "Establishing SSH transport");
++        let mut handle = self.establish_transport(connection, resolver)
++            .instrument(tracing::info_span!("transport", stage = "transport")).await
++            .map_err(|e| { tracing::error!(stage = "transport", error = %e, "SSH transport failed"); e })?;
++        tracing::info!(stage = "authentication", elapsed_ms = start.elapsed().as_millis() as u64, "SSH transport established; authenticating");
+         self.do_authenticate(&mut handle, connection, password, key_material)
+-            .await?;
++            .instrument(tracing::info_span!("authentication", stage = "authentication")).await
++            .map_err(|e| { tracing::error!(stage = "authentication", error = %e, "SSH authentication failed"); e })?;
++        tracing::info!(stage = "authentication", elapsed_ms = start.elapsed().as_millis() as u64, "SSH authenticated");
++        let handle = Arc::new(tokio::sync::Mutex::new(handle.0));
++        let health = super::forward_health::ForwardHealth::new(Arc::clone(&handle));
+         Ok(ForwardConn {
+-            handle: Arc::new(tokio::sync::Mutex::new(handle.0)),
++            handle,
++            health,
+             remote_routes: routes,
+         })
+     }
+--- a/src/engine/forward_health.rs
++++ b/src/engine/forward_health.rs
+@@ -0,0 +1,174 @@
++// Copyright (C) 2026 Wilson Glasser and Oryxis contributors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++// Adapted 2026-11-30 for TunnelWarden from engine/net_quality.rs
++// (spawn_quality_probe) and engine/transport.rs at Oryxis
++// 16ad2af83b424780ff60b6420a6c20a3b30c7143. Retain send_ping + NetQuality;
++// standalone forwards need bounded lock waits, consecutive-failure evidence,
++// shared lifetime and a terminal unhealthy latch consumed by the app's existing
++// liveness/retry loop. No reconnect decisions or payload inspection live here.
++use super::{SshError, forwarding::SharedHandle, net_quality::NetQuality};
++use std::{
++    future::Future,
++    sync::{Arc, Mutex},
++    time::Duration,
++};
++use tokio::{sync::watch, task::JoinHandle, time::Instant};
++use tracing::Instrument;
++use uuid::Uuid;
++
++pub const FORWARD_PROBE_INTERVAL: Duration = Duration::from_secs(15);
++pub const FORWARD_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
++pub const FORWARD_FAILURE_LIMIT: u32 = 3;
++pub const FORWARD_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
++
++#[derive(Clone, Debug)]
++pub struct ForwardHealthSnapshot {
++    pub connection_id: Uuid,
++    pub uptime_seconds: u64,
++    pub last_response_ago_seconds: Option<u64>,
++    pub last_rtt_ms: Option<u64>,
++    pub consecutive_failures: u32,
++    pub last_probe_error: Option<String>,
++    pub terminal_error: Option<String>,
++}
++
++#[derive(Default)]
++struct ProbeState {
++    last_reply: Option<Instant>,
++    failures: u32,
++    last_error: Option<String>,
++    terminal_error: Option<String>,
++}
++
++pub(crate) struct ForwardHealth {
++    id: Uuid,
++    started_at: Instant,
++    quality: Arc<NetQuality>,
++    state: Arc<Mutex<ProbeState>>,
++    task: JoinHandle<()>,
++}
++
++impl ForwardHealth {
++    pub(crate) fn new(handle: SharedHandle) -> Arc<Self> {
++        let id = Uuid::new_v4();
++        let quality = Arc::new(NetQuality::new());
++        let state = Arc::new(Mutex::new(ProbeState::default()));
++        let task_quality = quality.clone();
++        let task_state = state.clone();
++        let task = tokio::spawn(async move {
++            loop {
++                // sleep, not a catch-up interval: waking from system sleep
++                // must not manufacture three failures without three probes.
++                tokio::time::sleep(FORWARD_PROBE_INTERVAL).await;
++                let start = Instant::now();
++                let mut phase = "ssh_lock";
++                let outcome = tokio::time::timeout(FORWARD_PROBE_TIMEOUT, async {
++                    let handle = handle.lock().await;
++                    phase = "ssh_ping";
++                    handle.send_ping().await
++                }).await;
++                let mut state = task_state.lock().unwrap_or_else(|e| e.into_inner());
++                if state.terminal_error.is_some() { return; }
++                match outcome {
++                    Ok(Ok(())) => {
++                        task_quality.record_rtt(start.elapsed());
++                        if state.failures != 0 {
++                            tracing::info!(stage = "health_probe", failures = state.failures, "SSH probe recovered without reconnecting");
++                        }
++                        state.failures = 0;
++                        state.last_reply = Some(Instant::now());
++                        state.last_error = None;
++                    }
++                    result => {
++                        task_quality.record_timeout();
++                        state.failures = state.failures.saturating_add(1);
++                        let closed = matches!(&result, Ok(Err(_)));
++                        let reason = match result {
++                            Ok(Err(e)) => format!("SSH probe failed: {e}"),
++                            _ => format!("{phase} timed out after {}s", FORWARD_PROBE_TIMEOUT.as_secs()),
++                        };
++                        tracing::warn!(stage = phase, consecutive_failures = state.failures, error = %reason, "SSH health probe failed");
++                        state.last_error = Some(reason.clone());
++                        if closed || state.failures >= FORWARD_FAILURE_LIMIT {
++                            state.terminal_error = Some(reason);
++                            return;
++                        }
++                    }
++                }
++            }
++        }.instrument(tracing::info_span!("forward_health", connection_id = %id)));
++        Arc::new(Self {
++            id,
++            started_at: Instant::now(),
++            quality,
++            state,
++            task,
++        })
++    }
++
++    pub(crate) fn snapshot(&self) -> ForwardHealthSnapshot {
++        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        ForwardHealthSnapshot {
++            connection_id: self.id,
++            uptime_seconds: self.started_at.elapsed().as_secs(),
++            last_response_ago_seconds: state.last_reply.map(|at| at.elapsed().as_secs()),
++            last_rtt_ms: self
++                .quality
++                .snapshot()
++                .last_rtt
++                .map(|d| d.as_millis() as u64),
++            consecutive_failures: state.failures,
++            last_probe_error: state.last_error.clone(),
++            terminal_error: state.terminal_error.clone().or_else(|| {
++                self.task
++                    .is_finished()
++                    .then(|| "SSH health task exited unexpectedly".into())
++            }),
++        }
++    }
++    pub(crate) fn invalidate(&self, reason: &str) {
++        self.state
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .terminal_error = Some(reason.into());
++    }
++}
++
++impl Drop for ForwardHealth {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
++/// The timeout pattern from engine/session.rs (exec_capture_on), extended to
++/// cover lock acquisition and the existing forward cancellation channel too.
++/// Only connection SETUP is bounded; idle/long-lived streams remain valid.
++pub(crate) async fn forward_operation<T>(
++    phase: &'static str,
++    cancel: &mut watch::Receiver<bool>,
++    operation: impl Future<Output = Result<T, SshError>>,
++) -> Result<T, SshError> {
++    if *cancel.borrow() {
++        return Err(SshError::Channel(format!("{phase} cancelled")));
++    }
++    let started = Instant::now();
++    let result = tokio::select! {
++        biased;
++        _ = cancel.changed() => Err(SshError::Channel(format!("{phase} cancelled"))),
++        result = tokio::time::timeout(FORWARD_OPERATION_TIMEOUT, operation) => {
++            result.unwrap_or_else(|_| Err(SshError::Channel(format!("{phase} timed out after {}s", FORWARD_OPERATION_TIMEOUT.as_secs()))))
++        }
++    };
++    if let Err(ref error) = result {
++        if *cancel.borrow() || cancel.has_changed().is_err() {
++            tracing::info!(
++                stage = phase,
++                elapsed_ms = started.elapsed().as_millis() as u64,
++                "Forward request cancelled"
++            );
++        } else {
++            tracing::error!(stage = phase, elapsed_ms = started.elapsed().as_millis() as u64, %error, "Forward request did not complete");
++        }
++    }
++    result
++}
 --- a/src/engine/forwarding.rs
 +++ b/src/engine/forwarding.rs
-@@ -1,3 +1,9 @@
+@@ -1,4 +1,15 @@
 +// Copyright (C) 2026 Wilson Glasser and Oryxis contributors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +// Modified 2026-09-30 for TunnelWarden: passive per-rule payload counters only.
++// Modified 2026-11-30: reuse SSH probes for standalone health, detect listener
++// exit, bound setup/cancel waits, and propagate diagnostic spans. Preserve
++// upstream routes, bridge byte flow, cancel watches and shared connections.
 +// Source: crates/oryxis-ssh/src/engine/forwarding.rs at
 +// Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143.
 +use super::traffic::{ForwardTraffic, CountedWriter};
  use super::*;
++use super::forward_health::{ForwardHealth, forward_operation, FORWARD_OPERATION_TIMEOUT};
++use tracing::Instrument;
  
  // ---------------------------------------------------------------------------
-@@ -157,6 +163,7 @@
+ // SSH Handle (opaque wrapper for step-by-step connection)
+@@ -88,7 +99,7 @@
+         let remote_port = fwd.remote_port;
+         let local_port = fwd.local_port;
+ 
+-        let task = tokio::spawn(async move {
++        let task = spawn_forward(async move {
+             loop {
+                 let (stream, addr) = match listener.accept().await {
+                     Ok(v) => v,
+@@ -104,7 +115,7 @@
+ 
+                 let shared = Arc::clone(&shared);
+                 let remote_host = remote_host.clone();
+-                tokio::spawn(async move {
++                spawn_forward(async move {
+                     let channel: russh::Channel<russh::client::Msg> = {
+                         let handle = shared.lock().await;
+                         match handle.channel_open_direct_tcpip(
+@@ -157,6 +168,8 @@
  /// `ForwardSession` drops the sender, which also fires cancellation, so
  /// removing it from the registry tears the tunnel down cleanly.
  pub struct ForwardSession {
++    pub(crate) health: Option<Arc<ForwardHealth>>,
 +    pub(crate) traffic: ForwardTraffic,
      pub(crate) handle: SharedHandle,
      // `Arc` so an internal watcher (the RDP/VNC auto-close task) can hold a
      // second handle able to fire cancellation, alongside the owner's
-@@ -174,6 +181,13 @@
+@@ -174,14 +187,30 @@
  }
  
  impl ForwardSession {
+-    /// Whether the underlying SSH connection is still up. Uses `try_lock` so
+-    /// the liveness poll never blocks behind an in-flight bridge (a busy lock
+-    /// means the connection is being used, i.e. alive).
++    pub fn activity(&self) -> super::traffic::ForwardActivity { self.traffic.activity() }
 +    /// Successful payload writes (to SSH, from SSH), excluding protocol overhead.
 +    /// Counters belong to this attachment and reset on reattach.
 +    pub fn traffic_bytes(&self) -> (u64, u64) { self.traffic.bytes() }
@@ -801,18 +1066,80 @@
 +    /// Start of this attachment's traffic accounting (monotonic, not persisted).
 +    pub fn traffic_started_at(&self) -> std::time::Instant { self.traffic.started_at }
 +
-     /// Whether the underlying SSH connection is still up. Uses `try_lock` so
-     /// the liveness poll never blocks behind an in-flight bridge (a busy lock
-     /// means the connection is being used, i.e. alive).
-@@ -272,6 +286,7 @@
++    pub fn health(&self) -> Option<ForwardHealthSnapshot> { self.health.as_ref().map(|h| h.snapshot()) }
++
++    pub fn failure_reason(&self) -> Option<String> {
++        if let Some(reason) = self.health().and_then(|h| h.terminal_error) { return Some(reason); }
++        if self.is_cancelled() { return Some("Forward was cancelled".into()); }
++        if self._tasks.iter().any(|task| task.is_finished()) { return Some("Forward listener task exited".into()); }
++        match self.handle.try_lock() {
++            Ok(h) if h.is_closed() => Some("SSH connection closed".into()),
++            _ => None,
++        }
++    }
++
++    /// A busy lock alone proves nothing; the independent bounded SSH probe
++    /// decides liveness while a channel-open owns the handle.
+     pub fn is_alive(&self) -> bool {
+-        match self.handle.try_lock() {
+-            Ok(h) => !h.is_closed(),
+-            Err(_) => true,
+-        }
++        self.failure_reason().is_none()
+     }
+ 
+     /// Stop the forward: signal cancellation to all tasks and, for `-R`,
+@@ -190,8 +219,16 @@
+         let _ = self.cancel_tx.send(true);
+         self.remove_remote_route();
+         if let Some((host, port)) = &self.remote_bind {
+-            let handle = self.handle.lock().await;
+-            let _ = handle.cancel_tcpip_forward(host.clone(), *port as u32).await;
++            let result = tokio::time::timeout(FORWARD_OPERATION_TIMEOUT, async {
++                let handle = self.handle.lock().await;
++                handle.cancel_tcpip_forward(host.clone(), *port as u32).await
++            }).await;
++            if !matches!(result, Ok(Ok(()))) {
++                // The server bind may still exist. Retire the shared transport
++                // rather than reuse an ambiguous remote-forward registration.
++                if let Some(health) = &self.health { health.invalidate("Remote forward cancellation failed or timed out"); }
++                tracing::warn!(stage = "remote_cancel", ?result, "Remote listener release was not confirmed; shared connection will be retired");
++            }
+         }
+     }
+ 
+@@ -251,15 +288,18 @@
+ /// the last clone and the last attached `ForwardSession` are dropped.
+ #[derive(Clone)]
+ pub struct ForwardConn {
++    pub(crate) health: Arc<ForwardHealth>,
+     pub(crate) handle: SharedHandle,
+     pub(crate) remote_routes: RemoteRouteMap,
+ }
+ 
+ impl ForwardConn {
+-    /// Whether the underlying SSH connection is still up. Same `try_lock`
+-    /// reasoning as `ForwardSession::is_alive`: a busy lock means the
+-    /// connection is being used, i.e. alive.
++    pub fn health(&self) -> ForwardHealthSnapshot { self.health.snapshot() }
++    /// Whether the underlying SSH connection is still up. Keep the upstream
++    /// non-blocking handle check; a busy lock is provisionally alive only
++    /// while the independent bounded health probe has not declared failure.
+     pub fn is_alive(&self) -> bool {
++        if self.health.snapshot().terminal_error.is_some() { return false; }
+         match self.handle.try_lock() {
+             Ok(h) => !h.is_closed(),
+             Err(_) => true,
+@@ -272,6 +312,8 @@
      /// connection; cancelling it tears down only this rule's listener and
      /// tasks, never the connection or its sibling forwards.
      pub async fn attach(&self, rule: &PortForwardRule) -> Result<ForwardSession, SshError> {
++        if !self.is_alive() { return Err(SshError::Channel("SSH connection is unhealthy".into())); }
 +        let traffic = ForwardTraffic::default();
          let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
          let cancel_tx = Arc::new(cancel_tx);
  
-@@ -286,12 +301,14 @@
+@@ -286,12 +328,15 @@
                      rule.target_port,
                      rule.listen_port,
                      cancel_rx,
@@ -823,39 +1150,66 @@
                      rule.listen_host, rule.listen_port, rule.target_host, rule.target_port
                  );
                  Ok(ForwardSession {
++                    health: Some(self.health.clone()),
 +                    traffic,
                      handle: Arc::clone(&self.handle),
                      cancel_tx,
                      _tasks: vec![task],
-@@ -332,6 +349,7 @@
+@@ -319,20 +364,25 @@
+                 // tunnel inbound connections back to us. A denied request
+                 // (e.g. `AllowTcpForwarding no`) fails the toggle.
+                 let requested = {
+-                    let h = self.handle.lock().await;
+-                    h.tcpip_forward(rule.listen_host.clone(), rule.listen_port as u32)
+-                        .await
++                    tokio::time::timeout(FORWARD_OPERATION_TIMEOUT, async {
++                        let h = self.handle.lock().await;
++                        h.tcpip_forward(rule.listen_host.clone(), rule.listen_port as u32).await
++                    }).await
+                 };
+-                if let Err(e) = requested {
++                if !matches!(requested, Ok(Ok(_))) {
+                     lock_routes(&self.remote_routes).remove(&key);
++                    if requested.is_err() {
++                        self.health.invalidate("Remote forward request timed out; server bind is uncertain");
++                    }
+                     return Err(SshError::Channel(format!(
+-                        "remote forward request denied: {e}"
++                        "remote forward request failed or timed out: {requested:?}"
+                     )));
+                 }
                  let target_host = rule.target_host.clone();
                  let target_port = rule.target_port;
                  let mut cancel = cancel_rx;
+-                let task = tokio::spawn(async move {
 +                let task_traffic = traffic.clone();
-                 let task = tokio::spawn(async move {
++                let task = spawn_forward(async move {
                      loop {
                          tokio::select! {
-@@ -340,9 +358,10 @@
+                             _ = cancel.changed() => break,
+@@ -340,9 +390,10 @@
                                  Some(channel) => {
                                      let th = target_host.clone();
                                      let child_cancel = cancel.clone();
+-                                    tokio::spawn(async move {
 +                                    let traffic = task_traffic.clone();
-                                     tokio::spawn(async move {
++                                    spawn_forward(async move {
                                          bridge_channel_to_target(
 -                                            channel, th, target_port, child_cancel,
 +                                            channel, th, target_port, child_cancel, traffic,
                                          )
                                          .await;
                                      });
-@@ -357,6 +376,7 @@
+@@ -357,6 +408,8 @@
                      rule.listen_host, rule.listen_port, rule.target_host, rule.target_port
                  );
                  Ok(ForwardSession {
++                    health: Some(self.health.clone()),
 +                    traffic,
                      handle: Arc::clone(&self.handle),
                      cancel_tx,
                      _tasks: vec![task],
-@@ -372,12 +392,14 @@
+@@ -372,12 +425,15 @@
                      Arc::clone(&self.handle),
                      rule.listen_port,
                      cancel_rx,
@@ -866,31 +1220,36 @@
                      rule.listen_host, rule.listen_port
                  );
                  Ok(ForwardSession {
++                    health: Some(self.health.clone()),
 +                    traffic,
                      handle: Arc::clone(&self.handle),
                      cancel_tx,
                      _tasks: vec![task],
-@@ -428,6 +450,7 @@
+@@ -428,8 +484,9 @@
      target_port: u16,
      listen_port: u16,
      cancel: tokio::sync::watch::Receiver<bool>,
 +    traffic: ForwardTraffic,
  ) -> tokio::task::JoinHandle<()> {
-     tokio::spawn(async move {
+-    tokio::spawn(async move {
++    spawn_forward(async move {
          let mut cancel = cancel;
-@@ -450,9 +473,10 @@
+         loop {
+             let (stream, addr) = tokio::select! {
+@@ -450,9 +507,10 @@
              let shared = Arc::clone(&handle);
              let target_host = target_host.clone();
              let child_cancel = cancel.clone();
+-            tokio::spawn(async move {
 +            let traffic = traffic.clone();
-             tokio::spawn(async move {
++            spawn_forward(async move {
                  bridge_direct_tcpip(
 -                    shared, stream, target_host, target_port, listen_port, child_cancel,
 +                    shared, stream, target_host, target_port, listen_port, child_cancel, traffic,
                  )
                  .await;
              });
-@@ -512,6 +536,7 @@
+@@ -512,6 +570,7 @@
      cancel: tokio::sync::watch::Receiver<bool>,
      cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
      policy: AutoClose,
@@ -898,30 +1257,71 @@
  ) -> tokio::task::JoinHandle<()> {
      use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
  
-@@ -608,11 +633,12 @@
+@@ -531,7 +590,7 @@
+         let cancel_tx = Arc::clone(&cancel_tx);
+         let mut wake_rx = wake_rx;
+         let mut cancel_watch = cancel.clone();
+-        tokio::spawn(async move {
++        spawn_forward(async move {
+             loop {
+                 if *cancel_watch.borrow() {
+                     return; // already cancelled by the owner (Stop / drop)
+@@ -583,7 +642,7 @@
+         });
+     }
+ 
+-    tokio::spawn(async move {
++    spawn_forward(async move {
+         let mut cancel = cancel;
+         loop {
+             let (stream, addr) = tokio::select! {
+@@ -608,11 +667,12 @@
              let shared = Arc::clone(&handle);
              let target_host = target_host.clone();
              let child_cancel = cancel.clone();
 +            let traffic = traffic.clone();
              let active = Arc::clone(&active);
              let wake_tx = Arc::clone(&wake_tx);
-             tokio::spawn(async move {
+-            tokio::spawn(async move {
++            spawn_forward(async move {
                  bridge_direct_tcpip(
 -                    shared, stream, target_host, target_port, listen_port, child_cancel,
 +                    shared, stream, target_host, target_port, listen_port, child_cancel, traffic,
                  )
                  .await;
                  active.fetch_sub(1, Ordering::SeqCst);
-@@ -632,6 +658,7 @@
+@@ -632,37 +692,42 @@
      target_port: u16,
      src_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
 +    traffic: ForwardTraffic,
  ) {
-     let channel: russh::Channel<russh::client::Msg> = {
+-    let channel: russh::Channel<russh::client::Msg> = {
++    let mut activity = traffic.request();
++    let channel = forward_operation("channel_open", &mut cancel, async {
          let handle = shared.lock().await;
-@@ -653,8 +680,10 @@
+-        match handle
++        handle
+             .channel_open_direct_tcpip(
+                 target_host.clone(),
+                 target_port as u32,
+                 "127.0.0.1",
+                 src_port as u32,
+             )
+-            .await
+-        {
++            .await.map_err(SshError::from)
++    }).instrument(tracing::info_span!("destination", target_host = %target_host, target_port)).await;
++    let channel = match channel {
+             Ok(ch) => ch,
+             Err(e) => {
+-                tracing::error!("direct-tcpip to {}:{} failed: {}", target_host, target_port, e);
++                let _ = e; // forward_operation already recorded the structured failure.
+                 return;
+             }
+-        }
      };
++    activity.connected();
  
      let channel_stream = channel.into_stream();
 -    let (mut ch_reader, mut ch_writer) = tokio::io::split(channel_stream);
@@ -933,15 +1333,40 @@
  
      let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
      let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
-@@ -675,6 +704,7 @@
+ 
+     tokio::select! {
+         _ = cancel.changed() => {}
+-        r = c2t => { if let Err(e) = r { tracing::debug!("forward channel->tcp: {}", e); } }
+-        r = t2c => { if let Err(e) = r { tracing::debug!("forward tcp->channel: {}", e); } }
++        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "forward channel->tcp: {}", e); } }
++        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "forward tcp->channel: {}", e); } }
+     }
+ }
+ 
+@@ -675,32 +740,36 @@
      target_host: String,
      target_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
 +    traffic: ForwardTraffic,
  ) {
-     let stream = match tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await {
+-    let stream = match tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await {
++    let mut activity = traffic.request();
++    let stream = match forward_operation("target_connect", &mut cancel, async {
++        tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await.map_err(|e| SshError::Channel(e.to_string()))
++    }).instrument(tracing::info_span!("destination", target_host = %target_host, target_port)).await {
          Ok(s) => s,
-@@ -691,8 +721,10 @@
+         Err(e) => {
+-            tracing::error!(
+-                "remote forward target {}:{} unreachable: {}",
+-                target_host, target_port, e
+-            );
++            let _ = e; // Structured target_connect failure is already recorded.
+             return;
+         }
+     };
++    activity.connected();
+     // Interactive protocols (RDP, VNC) ride these bridges; Nagle only
+     // adds latency on top of the SSH channel's own framing.
      let _ = stream.set_nodelay(true);
  
      let channel_stream = channel.into_stream();
@@ -954,35 +1379,83 @@
  
      let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
      let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
-@@ -712,6 +744,7 @@
+ 
+     tokio::select! {
+         _ = cancel.changed() => {}
+-        r = c2t => { if let Err(e) = r { tracing::debug!("remote forward channel->tcp: {}", e); } }
+-        r = t2c => { if let Err(e) = r { tracing::debug!("remote forward tcp->channel: {}", e); } }
++        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "remote forward channel->tcp: {}", e); } }
++        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "remote forward tcp->channel: {}", e); } }
+     }
+ }
+ 
+@@ -712,8 +781,9 @@
      handle: SharedHandle,
      listen_port: u16,
      cancel: tokio::sync::watch::Receiver<bool>,
 +    traffic: ForwardTraffic,
  ) -> tokio::task::JoinHandle<()> {
-     tokio::spawn(async move {
+-    tokio::spawn(async move {
++    spawn_forward(async move {
          let mut cancel = cancel;
-@@ -732,8 +765,9 @@
+         loop {
+             let (stream, addr) = tokio::select! {
+@@ -732,8 +802,9 @@
              let _ = stream.set_nodelay(true);
              let shared = Arc::clone(&handle);
              let child_cancel = cancel.clone();
-+            let traffic = traffic.clone();
-             tokio::spawn(async move {
+-            tokio::spawn(async move {
 -                bridge_socks5(shared, stream, listen_port, child_cancel).await;
++            let traffic = traffic.clone();
++            spawn_forward(async move {
 +                bridge_socks5(shared, stream, listen_port, child_cancel, traffic).await;
              });
          }
          tracing::debug!("socks5 accept loop on {} stopped", listen_port);
-@@ -822,6 +856,7 @@
+@@ -822,8 +893,12 @@
      mut stream: tokio::net::TcpStream,
      src_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
 +    traffic: ForwardTraffic,
  ) {
-     let (dest_host, dest_port) = match socks5_negotiate(&mut stream).await {
+-    let (dest_host, dest_port) = match socks5_negotiate(&mut stream).await {
++    let mut activity = traffic.request();
++    let (dest_host, dest_port) = match forward_operation("socks_handshake", &mut cancel, async {
++        socks5_negotiate(&mut stream).await.map_err(|e| SshError::Channel(e.to_string()))
++    }).await {
          Ok(d) => d,
-@@ -856,8 +891,10 @@
+         Err(e) => {
+             tracing::debug!("socks5 negotiate failed: {}", e);
+@@ -831,7 +906,7 @@
+         }
+     };
+ 
+-    let channel = {
++    let channel = forward_operation("channel_open", &mut cancel, async {
+         let handle = shared.lock().await;
+         handle
+             .channel_open_direct_tcpip(
+@@ -840,12 +915,12 @@
+                 "127.0.0.1",
+                 src_port as u32,
+             )
+-            .await
+-    };
++            .await.map_err(SshError::from)
++    }).instrument(tracing::info_span!("destination", target_host = %dest_host, target_port = dest_port)).await;
+     let channel = match channel {
+         Ok(c) => c,
+         Err(e) => {
+-            tracing::error!("socks5 direct-tcpip to {}:{} failed: {}", dest_host, dest_port, e);
++            let _ = e; // Structured channel_open failure is already recorded.
+             // 0x05 = connection refused / general failure.
+             let _ = socks5_reply(&mut stream, 0x05).await;
+             return;
+@@ -854,17 +929,20 @@
+     if socks5_reply(&mut stream, 0x00).await.is_err() {
+         return;
      }
++    activity.connected();
  
      let channel_stream = channel.into_stream();
 -    let (mut ch_reader, mut ch_writer) = tokio::io::split(channel_stream);
@@ -994,26 +1467,56 @@
      let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
      let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
  
+     tokio::select! {
+         _ = cancel.changed() => {}
+-        r = c2t => { if let Err(e) = r { tracing::debug!("socks5 channel->tcp: {}", e); } }
+-        r = t2c => { if let Err(e) = r { tracing::debug!("socks5 tcp->channel: {}", e); } }
++        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "socks5 channel->tcp: {}", e); } }
++        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "socks5 tcp->channel: {}", e); } }
+     }
+ }
+ 
+@@ -915,3 +993,8 @@
+         assert_eq!(route_lookup::<u32>(&HashMap::new(), "127.0.0.1", 8080), None);
+     }
+ }
++
++// Tokio tasks do not automatically inherit the rule/host diagnostic context.
++fn spawn_forward<T: Send + 'static>(future: impl std::future::Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
++    tokio::spawn(future.instrument(tracing::info_span!("forward_task", task_id = %uuid::Uuid::new_v4())))
++}
 --- a/src/engine/mod.rs
 +++ b/src/engine/mod.rs
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,10 @@
  mod errors;
  mod exec;
  mod forwarding;
++// TunnelWarden 2026-11-30: Oryxis probe adapted to standalone forwards.
++mod forward_health;
 +// TunnelWarden 2026-09-30: passive payload instrumentation.
 +mod traffic;
  mod handler;
  mod kbi;
  mod monitor_conn;
+@@ -34,6 +38,8 @@
+ 
+ pub use errors::*;
+ pub use forwarding::*;
++pub use traffic::ForwardActivity;
++pub use forward_health::{ForwardHealthSnapshot, FORWARD_PROBE_INTERVAL, FORWARD_PROBE_TIMEOUT, FORWARD_FAILURE_LIMIT, FORWARD_OPERATION_TIMEOUT};
+ pub use monitor_conn::MonitorConn;
+ pub use net_quality::{NetQuality, NetQualitySnapshot};
+ pub use proxy_consent::trusted_only_proxy_command_ask;
 --- a/src/engine/session.rs
 +++ b/src/engine/session.rs
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,6 @@
 +// Modified 2026-09-30 for TunnelWarden: thread passive payload counters.
++// Modified 2026-11-30: callback forward uses its owning transport health.
 +// Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143, crates/oryxis-ssh/src/engine/session.rs
  use super::*;
  
  // ---------------------------------------------------------------------------
-@@ -347,6 +349,7 @@
+@@ -347,6 +350,7 @@
          let cancel_tx = Arc::new(cancel_tx);
          let listener = bind_forward_listener(listen_host, listen_port).await?;
          let handle = Arc::clone(self.transport.handle());
@@ -1021,7 +1524,7 @@
          let task = spawn_autoclose_local_forward_task(
              listener,
              Arc::clone(&handle),
-@@ -356,12 +359,14 @@
+@@ -356,12 +360,15 @@
              cancel_rx,
              Arc::clone(&cancel_tx),
              policy,
@@ -1032,19 +1535,25 @@
              listen_host, listen_port, target_host, target_port
          );
          Ok(ForwardSession {
++            health: None,
 +                traffic,
              handle,
              cancel_tx,
              _tasks: vec![task],
 --- a/src/engine/traffic.rs
 +++ b/src/engine/traffic.rs
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,119 @@
 +// TunnelWarden addition, 2026-09-30. SPDX-License-Identifier: AGPL-3.0-or-later
 +// Passive accounting around the pinned Oryxis writers. No buffering, transport,
 +// task, cancellation or retry decisions live here.
++// Modified 2026-11-30: passive setup/active request counters for diagnostics.
 +use std::{
-+    io, pin::Pin,
-+    sync::{Arc, atomic::{AtomicU64, Ordering}},
++    io,
++    pin::Pin,
++    sync::{
++        Arc,
++        atomic::{AtomicU64, Ordering},
++    },
 +    task::{Context, Poll},
 +};
 +use tokio::io::AsyncWrite;
@@ -1054,23 +1563,96 @@
 +    pub started_at: std::time::Instant,
 +    pub sent: Arc<AtomicU64>,
 +    pub received: Arc<AtomicU64>,
++    activity: Arc<Activity>,
 +}
 +impl Default for ForwardTraffic {
-+    fn default() -> Self { Self { started_at: std::time::Instant::now(), sent: Arc::default(), received: Arc::default() } }
-+}
-+impl ForwardTraffic {
-+    pub fn bytes(&self) -> (u64, u64) {
-+        (self.sent.load(Ordering::Relaxed), self.received.load(Ordering::Relaxed))
++    fn default() -> Self {
++        Self {
++            started_at: std::time::Instant::now(),
++            sent: Arc::default(),
++            received: Arc::default(),
++            activity: Arc::default(),
++        }
 +    }
 +}
-+pub(crate) struct CountedWriter<W> { inner: W, bytes: Arc<AtomicU64> }
++#[derive(Default)]
++struct Activity {
++    pending: AtomicU64,
++    active: AtomicU64,
++    accepted: AtomicU64,
++    unsuccessful: AtomicU64,
++}
++#[derive(Clone, Copy, Debug)]
++pub struct ForwardActivity {
++    pub pending_requests: u64,
++    pub active_streams: u64,
++    pub requests_started: u64,
++    pub requests_failed_or_cancelled: u64,
++}
++pub(crate) struct RequestActivity {
++    activity: Arc<Activity>,
++    connected: bool,
++}
++impl RequestActivity {
++    pub fn connected(&mut self) {
++        self.activity.pending.fetch_sub(1, Ordering::Relaxed);
++        self.activity.active.fetch_add(1, Ordering::Relaxed);
++        self.connected = true;
++    }
++}
++impl Drop for RequestActivity {
++    fn drop(&mut self) {
++        if self.connected {
++            self.activity.active.fetch_sub(1, Ordering::Relaxed);
++        } else {
++            self.activity.pending.fetch_sub(1, Ordering::Relaxed);
++            self.activity.unsuccessful.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++}
++impl ForwardTraffic {
++    pub fn activity(&self) -> ForwardActivity {
++        ForwardActivity {
++            pending_requests: self.activity.pending.load(Ordering::Relaxed),
++            active_streams: self.activity.active.load(Ordering::Relaxed),
++            requests_started: self.activity.accepted.load(Ordering::Relaxed),
++            requests_failed_or_cancelled: self.activity.unsuccessful.load(Ordering::Relaxed),
++        }
++    }
++    pub fn request(&self) -> RequestActivity {
++        self.activity.pending.fetch_add(1, Ordering::Relaxed);
++        self.activity.accepted.fetch_add(1, Ordering::Relaxed);
++        RequestActivity {
++            activity: self.activity.clone(),
++            connected: false,
++        }
++    }
++    pub fn bytes(&self) -> (u64, u64) {
++        (
++            self.sent.load(Ordering::Relaxed),
++            self.received.load(Ordering::Relaxed),
++        )
++    }
++}
++pub(crate) struct CountedWriter<W> {
++    inner: W,
++    bytes: Arc<AtomicU64>,
++}
 +impl<W> CountedWriter<W> {
-+    pub fn new(inner: W, bytes: Arc<AtomicU64>) -> Self { Self { inner, bytes } }
++    pub fn new(inner: W, bytes: Arc<AtomicU64>) -> Self {
++        Self { inner, bytes }
++    }
 +}
 +impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWriter<W> {
-+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
 +        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-+        if let Poll::Ready(Ok(n)) = result { self.bytes.fetch_add(n as u64, Ordering::Relaxed); }
++        if let Poll::Ready(Ok(n)) = result {
++            self.bytes.fetch_add(n as u64, Ordering::Relaxed);
++        }
 +        result
 +    }
 +    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

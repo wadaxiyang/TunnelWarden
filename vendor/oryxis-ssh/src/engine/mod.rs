@@ -20,6 +20,8 @@ mod dial_clock;
 mod errors;
 mod exec;
 mod forwarding;
+// TunnelWarden 2026-11-30: Oryxis probe adapted to standalone forwards.
+mod forward_health;
 // TunnelWarden 2026-09-30: passive payload instrumentation.
 mod traffic;
 mod handler;
@@ -36,6 +38,8 @@ mod terminfo;
 
 pub use errors::*;
 pub use forwarding::*;
+pub use traffic::ForwardActivity;
+pub use forward_health::{ForwardHealthSnapshot, FORWARD_PROBE_INTERVAL, FORWARD_PROBE_TIMEOUT, FORWARD_FAILURE_LIMIT, FORWARD_OPERATION_TIMEOUT};
 pub use monitor_conn::MonitorConn;
 pub use net_quality::{NetQuality, NetQualitySnapshot};
 pub use proxy_consent::trusted_only_proxy_command_ask;

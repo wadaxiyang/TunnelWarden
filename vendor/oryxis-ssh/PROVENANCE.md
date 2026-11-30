@@ -1,4 +1,4 @@
-# Pinned Oryxis SSH with passive traffic accounting
+# Pinned Oryxis SSH with forwarding diagnostics
 
 Source: https://github.com/wilsonglasser/oryxis
 Commit: `16ad2af83b424780ff60b6420a6c20a3b30c7143`
@@ -30,3 +30,34 @@ delivery to the final application or public reachability.
 including these additions. `python scripts/verify-vendor.py` verifies that diff
 against Cargo's pinned git checkout; use --write only when reviewing a change.
 The traffic adapter retains its inline unit tests for payload accounting.
+
+## 2026-11-30: v0.2.5 standalone-forward health
+
+The SHA remains unchanged. The following narrowly scoped adaptations are
+required to diagnose and recover stale long-lived standalone tunnels:
+
+- `engine/forward_health.rs`: adapt `engine/net_quality.rs::spawn_quality_probe`
+  and `engine/transport.rs` ownership to shared standalone forwards. Reuse
+  Oryxis `NetQuality` and the same SSH ping, with a 15-second interval,
+  10-second deadline covering the lock and reply, and three consecutive
+  timeouts before unhealthy is latched. Transport errors fail immediately.
+  Timer sleep avoids catch-up failures after suspend. The application still
+  owns the original liveness sweep and retry ladder.
+- `engine/forwarding.rs`: keep original routing, sharing and byte bridges;
+  observe listener completion; bound channel/SOCKS/target setup and remote
+  request/cancellation at 15 seconds; observe cancellation during setup.
+  Unconfirmed remote registration/release retires the shared connection
+  because the server bind is uncertain. Individual destination failures do
+  not invalidate SSH. Propagate diagnostic spans through spawned tasks.
+- `engine/connect.rs`, `engine/session.rs`, `engine/mod.rs`: attach one shared
+  health owner to standalone connections and expose diagnostic snapshots;
+  add transport/authentication phase events. Callback forwards retain their
+  existing owning transport and have no additional health task.
+- `engine/traffic.rs`: add passive pending/active/completed request counters
+  using RAII, without changing stream buffering or byte flow.
+
+`crates/tunnelwarden-tests` exercises the public APIs and existing app runtime
+against an in-process SSH server and a controllable loopback blackhole proxy.
+The test-only server setup/key come from the same pinned Oryxis test harness.
+The reviewed diff is still `upstream/oryxis-ssh-traffic.patch` for compatibility
+with the existing provenance verifier; it now includes the changes above.

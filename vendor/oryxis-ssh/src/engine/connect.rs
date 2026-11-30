@@ -1,4 +1,5 @@
 // Modified 2026-09-30 for TunnelWarden: thread passive payload counters.
+// Modified 2026-11-30: standalone connection health and phase diagnostics.
 // Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143, crates/oryxis-ssh/src/engine/connect.rs
 use super::*;
 
@@ -295,6 +296,7 @@ impl SshEngine {
         );
         Ok((
             ForwardSession {
+                health: None,
                 traffic,
                 handle: shared,
                 cancel_tx,
@@ -326,11 +328,22 @@ impl SshEngine {
     ) -> Result<ForwardConn, SshError> {
         let routes: RemoteRouteMap = Arc::default();
         self.remote_routes = Some(Arc::clone(&routes));
-        let mut handle = self.establish_transport(connection, resolver).await?;
+        use tracing::Instrument;
+        let start = std::time::Instant::now();
+        tracing::info!(stage = "transport", jump_hops = connection.jump_chain.len(), "Establishing SSH transport");
+        let mut handle = self.establish_transport(connection, resolver)
+            .instrument(tracing::info_span!("transport", stage = "transport")).await
+            .map_err(|e| { tracing::error!(stage = "transport", error = %e, "SSH transport failed"); e })?;
+        tracing::info!(stage = "authentication", elapsed_ms = start.elapsed().as_millis() as u64, "SSH transport established; authenticating");
         self.do_authenticate(&mut handle, connection, password, key_material)
-            .await?;
+            .instrument(tracing::info_span!("authentication", stage = "authentication")).await
+            .map_err(|e| { tracing::error!(stage = "authentication", error = %e, "SSH authentication failed"); e })?;
+        tracing::info!(stage = "authentication", elapsed_ms = start.elapsed().as_millis() as u64, "SSH authenticated");
+        let handle = Arc::new(tokio::sync::Mutex::new(handle.0));
+        let health = super::forward_health::ForwardHealth::new(Arc::clone(&handle));
         Ok(ForwardConn {
-            handle: Arc::new(tokio::sync::Mutex::new(handle.0)),
+            handle,
+            health,
             remote_routes: routes,
         })
     }

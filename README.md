@@ -31,9 +31,9 @@ TunnelWarden is an open-source SSH tunnel manager for Windows, built with **Taur
 - **Multiple authentication methods**: Passwords, private keys, encrypted private keys, and external SSH agents. Passwords are stored in Windows Credential Manager; key passphrases are never saved, and unlocked keys remain only in the current process's memory.
 - **Host fingerprint verification**: Confirm host keys on first connection or when a fingerprint changes. Unattended connections never automatically trust unknown or changed keys.
 - **Tunnel lifecycle controls**: Start, stop, and restart individual rules, or start and stop tunnels in bulk. Multiple forwards to the same host share an SSH connection; stopping one rule leaves the others running.
-- **Automatic startup and reconnection**: Enable connection at application startup for each rule, with backoff retries after disconnection. Manually stopping a tunnel cancels its current retries.
+- **Automatic startup and reconnection**: Enable connection at application startup for each rule. Shared SSH connections are actively probed, so silent network failures also trigger the existing backoff retries when auto-reconnect is enabled. Manually stopping a tunnel cancels its retries.
 - **Live traffic and status**: View upload and download rates, cumulative traffic and duration for the current connection, and traffic charts covering the last minute or five minutes.
-- **Activity and diagnostics**: Review activity per tunnel, filter errors, and export a JSON diagnostic report to help troubleshoot connection issues.
+- **Activity and diagnostics**: Persistent, rotating structured logs include connection/request identifiers, error stages, health summaries and recovery attempts. View SSH health and the last fault after recovery, or export a JSON report with the retained journal.
 - **Tray and background operation**: Keep tunnels running after closing the window. Start and stop rules from the tray, and hover to see traffic for running tunnels. Launch in the background at Windows login without keeping a WebView window open.
 - **English and Chinese**: Follow the system language by default: Chinese for Chinese locales, English for all others. Switch between following the system, Simplified Chinese, and English in Settings.
 
@@ -58,7 +58,9 @@ A few things to keep in mind:
 
 - External access to remote forwards depends on the SSH server's forwarding policy, `GatewayPorts`, firewall, and network configuration.
 - Encrypted private keys must be unlocked again after fully quitting the application. An unlocked external SSH agent can be used for unattended startup.
-- Traffic charts collect samples only while the details page is open and clear when you leave it. Activity history belongs to the current process session and clears when the application exits.
+- Traffic charts collect samples only while the details page is open and clear when you leave it. Activity logs survive application restarts; the interface shows the latest 1,000 entries, and diagnostics export includes the retained journal (four files of up to 5 MiB each). The live last-fault panel lasts for the current process; its logged evidence is retained on disk.
+- SSH health probes wait 15 seconds between checks and allow 10 seconds for a response. Three consecutive timeouts mark a connection unhealthy; transport closure can be detected sooner. Recovery follows the auto-reconnect setting and existing backoff. Request setup is bounded to 15 seconds; healthy idle streams are not timed out. A healthy SSH connection does not prove that the destination service is available.
+- Logs exclude credentials and private keys but can contain addresses and server error details. Review exported diagnostics before sharing.
 
 ## Development
 
@@ -108,7 +110,8 @@ Installers are written to `target/release/bundle/nsis/` and `target/release/bund
 src/                         Svelte interface and TypeScript
 src-tauri/                   Tauri commands, events, tray, and desktop integration
 crates/tunnelwarden-core/    Tunnel runtime, configuration, credentials, and application logic
-vendor/oryxis-ssh/           Pinned SSH engine with traffic accounting patches
+crates/tunnelwarden-tests/   Test-only SSH server and network fault fixtures
+vendor/oryxis-ssh/           Pinned SSH engine with traffic and health patches
 upstream/                   Oryxis application reference source and patch records
 scripts/                    Build checks, license collection, and release tools
 ```

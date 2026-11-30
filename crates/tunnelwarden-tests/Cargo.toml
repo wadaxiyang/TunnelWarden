@@ -1,0 +1,16 @@
+[package]
+name = "tunnelwarden-tests"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+tunnelwarden-core = { path = "../tunnelwarden-core" }
+oryxis-core.workspace = true
+oryxis-ssh.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+uuid.workspace = true
+tracing.workspace = true
+russh = "=0.62.7"
+

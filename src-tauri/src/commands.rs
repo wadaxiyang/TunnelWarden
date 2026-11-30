@@ -165,7 +165,10 @@ pub async fn export_error_logs(
     app: tauri::AppHandle,
     service: Service<'_>,
 ) -> Result<Option<String>, String> {
-    let report = service.diagnostic_report()?;
+    let reporting = service.inner().clone();
+    let report = tokio::task::spawn_blocking(move || reporting.diagnostic_report())
+        .await
+        .map_err(|e| e.to_string())??;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()

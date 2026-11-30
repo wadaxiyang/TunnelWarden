@@ -51,9 +51,13 @@ pub fn run() {
         )
         .setup(|app| {
             let path = app.path().app_data_dir()?.join("config.json");
+            let logs = Arc::new(tunnelwarden_core::logs::LogBook::open(
+                path.with_file_name("diagnostics").join("events.jsonl"),
+            ));
+            tunnelwarden_core::logs::install(logs.clone()).map_err(std::io::Error::other)?;
             let store = Arc::new(ConfigStore::open(path).map_err(std::io::Error::other)?);
             let service = tauri::async_runtime::block_on(async {
-                AppService::new(store, Arc::new(PlatformSecrets))
+                AppService::with_logs(store, Arc::new(PlatformSecrets), logs)
             });
             let mut runtime = service.runtime.subscribe();
             let handle = app.handle().clone();
@@ -94,12 +98,17 @@ pub fn run() {
                 loop {
                     match logs.recv().await {
                         Ok(entry) => {
-                            if let Ok(line) = serde_json::to_string(&entry) {
-                                log::info!(target: "tunnelwarden", "{line}");
-                            }
+                            // Already persisted by LogBook before broadcasting.
                             let _ = handle.emit("tunnelwarden://log", entry);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                            tracing::warn!(
+                                stage = "ui_delivery",
+                                count,
+                                "Live log view lagged; records remain in the diagnostic journal"
+                            );
+                            let _ = handle.emit("tunnelwarden://logs-refresh", ());
+                        }
                         Err(_) => break,
                     }
                 }

@@ -179,3 +179,11 @@ main.detail-main { height: 100dvh; display: flex; flex-direction: column; overfl
 }
 
 @media (max-height: 620px) { .traffic-panel .traffic-chart text { font-size: 17px; } }
+
+.log-details, .fault-details { margin-top: 8px; font-size: 12px; }
+.log-details summary, .fault-details summary { cursor: pointer; color: var(--muted); }
+.log-details dl { margin: 12px 0; grid-template-columns: 130px minmax(0, 1fr); }
+.log-details dd, .fault-details p { overflow-wrap: anywhere; white-space: pre-wrap; }
+.fault-details { margin-bottom: 24px; }
+.fault-details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+.log-row { grid-template-columns: 150px 44px minmax(0, 1fr); }

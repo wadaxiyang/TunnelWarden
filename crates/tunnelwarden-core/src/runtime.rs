@@ -5,9 +5,13 @@
 // Source: crates/oryxis-app/src/dispatch_port_forwards.rs, app.rs,
 // boot/mod.rs, subscription.rs, messages/port_forward.rs
 // Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143.
+// Modified 2026-11-30: diagnostic spans/snapshots, probe/listener evidence and
+// awaited recovery cleanup. Retain the upstream starting set and retry ladder.
 //! The Oryxis standalone registry, shared host connections and retry ladder.
 
-use crate::dto::{RuntimeSnapshot, RuntimeTunnel, TunnelStatus, TunnelTraffic};
+use crate::dto::{
+    RuntimeSnapshot, RuntimeTunnel, TunnelDiagnostics, TunnelFault, TunnelStatus, TunnelTraffic,
+};
 use oryxis_core::models::port_forward_rule::PortForwardRule;
 use oryxis_ssh::{ForwardConn, ForwardSession};
 use std::{
@@ -22,6 +26,7 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
+use tracing::Instrument;
 use uuid::Uuid;
 
 pub type DialFuture = Pin<Box<dyn Future<Output = Result<ForwardConn, String>> + Send>>;
@@ -151,6 +156,9 @@ struct RuntimeState {
     port_forward_agent_watch: Option<PfAgentWatch>,
     auto_reconnect: bool,
     errors: HashMap<Uuid, String>,
+    last_faults: HashMap<Uuid, TunnelFault>,
+    last_summary: Instant,
+    last_liveness: Instant,
     // IPC bookkeeping only: Stop waits for an in-flight attach to cancel
     // before allowing a new Start. No generations or alternate supervisor.
     attaching: HashSet<Uuid>,
@@ -172,6 +180,9 @@ impl RuntimeState {
             port_forward_retry: HashMap::new(),
             port_forward_agent_watch: None,
             errors: HashMap::new(),
+            last_faults: HashMap::new(),
+            last_summary: Instant::now(),
+            last_liveness: Instant::now(),
             attaching: HashSet::new(),
             stop_waiters: HashMap::new(),
         }
@@ -202,6 +213,15 @@ impl RuntimeState {
                         id: r.id,
                         status,
                         last_error: self.errors.get(&r.id).cloned(),
+                        last_fault: self.last_faults.get(&r.id).cloned(),
+                        diagnostics: self
+                            .active_forwards
+                            .get(&r.id)
+                            .and_then(|s| TunnelDiagnostics::capture(s)),
+                        retry_attempts: self
+                            .port_forward_retry
+                            .get(&r.id)
+                            .map_or(0, |p| p.attempts),
                         next_retry_at: self.port_forward_retry.get(&r.id).map(|p| {
                             epoch.saturating_add(
                                 p.next_at.saturating_duration_since(now).as_millis() as u64,
@@ -222,6 +242,8 @@ impl RuntimeState {
         // make the callbacks no-ops; the agent census only runs during retry.
         let mut liveness = tokio::time::interval(Duration::from_secs(5));
         let mut retry = tokio::time::interval(Duration::from_secs(15));
+        liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let task = tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -257,6 +279,7 @@ impl RuntimeState {
                         else {
                             self.port_forward_rules = rules; self.auto_reconnect = auto_reconnect;
                             self.errors.retain(|id, _| self.port_forward_rules.iter().any(|r| r.id == *id));
+                            self.last_faults.retain(|id, _| self.port_forward_rules.iter().any(|r| r.id == *id));
                             self.port_forward_retry.retain(|id, _| self.port_forward_rules.iter().any(|r| r.id == *id && pf_retry_still_wanted(r.auto_start, auto_reconnect)));
                             let _ = reply.send(Ok(()));
                         }
@@ -277,7 +300,7 @@ impl RuntimeState {
                     Some(Err(e)) => { tracing::error!("Runtime task failed: {e}"); Task::none() }
                     None => Task::none(),
                 },
-                _ = liveness.tick() => { self.handle_liveness_tick(); Task::none() },
+                _ = liveness.tick() => self.handle_liveness_tick(),
                 _ = retry.tick() => self.handle_port_forward_retry_tick(),
             };
             for future in task.0 {
@@ -295,6 +318,7 @@ impl RuntimeState {
         }
     }
     fn stop_port_forward(&mut self, id: Uuid, reply: Reply) -> Task<Message> {
+        tracing::info!(tunnel_id = %id, stage = "stop", reason = "explicit_stop", "Stopping tunnel; pending retries cancelled");
         self.port_forward_starting.remove(&id);
         // TunnelWarden edit adapter (2026-09-29): a stopped rule can be saved
         // with another host before this dial completes. Withdraw its queued
@@ -359,6 +383,7 @@ impl RuntimeState {
                 match res {
                     Ok(session) => {
                         if was_starting && self.port_forward_rules.iter().any(|r| r.id == id) {
+                            tracing::info!(tunnel_id = %id, stage = "running", health = ?session.health(), "Forward attached successfully");
                             self.active_forwards.insert(id, session);
                             self.port_forward_retry.remove(&id);
                             self.errors.remove(&id);
@@ -374,6 +399,15 @@ impl RuntimeState {
                     }
                     Err(e) => {
                         if was_starting {
+                            tracing::error!(tunnel_id = %id, stage = "start_failed", error = %e, "Tunnel start failed");
+                            self.last_faults.insert(
+                                id,
+                                TunnelFault {
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                    reason: e.clone(),
+                                    diagnostics: None,
+                                },
+                            );
                             self.pf_mark_retry_pending(id, PfRetryCause::StartFailed);
                             self.errors.insert(id, e);
                         }
@@ -385,7 +419,22 @@ impl RuntimeState {
             }
         }
     }
-    fn handle_liveness_tick(&mut self) {
+    fn handle_liveness_tick(&mut self) -> Task<Message> {
+        let now = Instant::now();
+        if now.duration_since(self.last_liveness) > Duration::from_secs(20) {
+            tracing::warn!(
+                stage = "runtime_tick",
+                gap_seconds = now.duration_since(self.last_liveness).as_secs(),
+                "Runtime timer gap; possible sleep/resume or scheduling delay"
+            );
+        }
+        self.last_liveness = now;
+        if now.duration_since(self.last_summary) >= Duration::from_secs(60) {
+            for (id, session) in &self.active_forwards {
+                tracing::info!(tunnel_id = %id, stage = "health_summary", diagnostics = ?TunnelDiagnostics::capture(session), "Periodic tunnel health summary");
+            }
+            self.last_summary = now;
+        }
         // Drop forwards whose underlying connection died; never lie "running".
         let dead: Vec<Uuid> = self
             .active_forwards
@@ -393,15 +442,40 @@ impl RuntimeState {
             .filter(|(_, s)| !s.is_alive())
             .map(|(id, _)| *id)
             .collect();
+        let mut cleanup = Vec::new();
         for id in dead {
-            self.active_forwards.remove(&id);
-            self.pf_mark_retry_pending(id, PfRetryCause::Dropped);
-            self.errors.insert(
+            let Some(session) = self.active_forwards.remove(&id) else {
+                continue;
+            };
+            let reason = session
+                .failure_reason()
+                .unwrap_or_else(|| "Forward unhealthy".into());
+            let diagnostics = TunnelDiagnostics::capture(&session);
+            tracing::error!(tunnel_id = %id, stage = "liveness", %reason, ?diagnostics, "Forward unhealthy; saving evidence and releasing old listener");
+            self.last_faults.insert(
                 id,
-                "SSH connection closed; check the server and network".into(),
+                TunnelFault {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    reason: reason.clone(),
+                    diagnostics,
+                },
             );
+            self.pf_mark_retry_pending(id, PfRetryCause::Dropped);
+            self.errors.insert(id, reason);
+            // Reuse the existing Stop/Start barrier. A manual Stop while this
+            // cleanup runs withdraws the retry and waits for the same task.
+            self.stop_waiters.entry(id).or_default();
+            cleanup.push(Task::perform(
+                async move { session.cancel().await },
+                move |_| Message::Cancelled(id),
+            ));
         }
+        self.forward_conns.retain(|_, c| match c {
+            PfHostConn::Up(c) => c.is_alive(),
+            _ => true,
+        });
         self.pf_gc_host_conns();
+        Task::batch(cleanup)
     }
     fn start_port_forward(&mut self, id: Uuid, boot_auto_start: bool) -> Task<Message> {
         if self.active_forwards.contains_key(&id)
@@ -416,6 +490,7 @@ impl RuntimeState {
         let host_id = rule.host_id;
         match self.forward_conns.get_mut(&host_id) {
             Some(PfHostConn::Up(fconn)) if fconn.is_alive() => {
+                tracing::info!(tunnel_id = %id, %host_id, connection_id = %fconn.health().connection_id, stage = "reuse", "Reusing shared SSH connection");
                 let fconn = fconn.clone();
                 self.port_forward_starting.insert(id);
                 return self.attach_port_forward_task(fconn, id);
@@ -435,9 +510,14 @@ impl RuntimeState {
         self.port_forward_starting.insert(id);
         self.forward_conns
             .insert(host_id, PfHostConn::Connecting { pending: vec![id] });
-        Task::perform(self.dialer.connect(host_id, boot_auto_start), move |r| {
-            Message::ConnReady(host_id, r)
-        })
+        let attempt_id = Uuid::new_v4();
+        tracing::info!(%host_id, %attempt_id, tunnel_id = %id, stage = "dial", unattended = boot_auto_start, "Starting SSH connection attempt");
+        Task::perform(
+            self.dialer.connect(host_id, boot_auto_start).instrument(
+                tracing::info_span!("ssh_connect", %host_id, %attempt_id, stage = "connect"),
+            ),
+            move |r| Message::ConnReady(host_id, r),
+        )
     }
     /// Task that attaches a rule onto its host's live shared connection:
     /// binds the listener / requests the server-side bind and reports back
@@ -449,9 +529,10 @@ impl RuntimeState {
             return Task::none();
         };
         self.attaching.insert(id);
+        let span = tracing::info_span!("forward_attach", tunnel_id = %id, host_id = %rule.host_id, connection_id = %fconn.health().connection_id, stage = "attach");
         Task::perform(
             async move {
-                fconn
+                let result = fconn
                     .attach(&rule)
                     .await
                     .map(Arc::new)
@@ -459,8 +540,14 @@ impl RuntimeState {
                         if rule.kind == oryxis_core::models::port_forward_rule::ForwardKind::Remote {
                             format!("Remote listener {}:{} was not established: {e}. Check server AllowTcpForwarding, PermitListen, GatewayPorts and port conflicts. The SSH server may not report the exact policy that refused the request.", rule.listen_host, rule.listen_port)
                         } else { e.to_string() }
-                    })
-            },
+                    });
+                if let Ok(ref session) = result
+                    && let Some(reason) = session.failure_reason() {
+                    session.cancel().await;
+                    return Err(reason);
+                }
+                result
+            }.instrument(span),
             move |res| Message::Started(id, res),
         )
     }
@@ -592,8 +679,10 @@ impl RuntimeState {
             PfRetryCause::StartFailed => is_auto,
         };
         if !allowed {
+            tracing::info!(tunnel_id = %id, stage = "retry", "Automatic retry disabled by tunnel/application settings");
             return;
         }
+        tracing::info!(tunnel_id = %id, stage = "retry", "Scheduling recovery with existing retry backoff");
         self.port_forward_retry
             .entry(id)
             .or_insert_with(|| PfRetry {
@@ -706,7 +795,7 @@ impl RuntimeState {
             // An attempt is already in flight (or the connect just landed);
             // don't stack a second one. `start_port_forward` also guards
             // this, but skipping here keeps the backoff honest.
-            if self.port_forward_starting.contains(&id) {
+            if self.port_forward_starting.contains(&id) || self.stop_waiters.contains_key(&id) {
                 continue;
             }
             if self
@@ -726,7 +815,7 @@ impl RuntimeState {
                 retry.attempts = retry.attempts.saturating_add(1);
                 retry.next_at = now + pf_retry_backoff(retry.attempts);
             }
-            tracing::info!("retrying auto-start port forward {id}");
+            tracing::info!(tunnel_id = %id, stage = "retry_attempt", attempt = self.port_forward_retry.get(&id).map_or(0, |r| r.attempts), "Retrying tunnel connection");
             tasks.push(self.start_port_forward(id, true));
         }
         Task::batch(tasks)

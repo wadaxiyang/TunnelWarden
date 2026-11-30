@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod dial;
 pub mod dto;
 pub mod i18n;
+mod journal;
 pub mod logs;
 pub mod runtime;
 pub mod service;

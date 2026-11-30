@@ -172,6 +172,9 @@ mod tests {
                 status,
                 last_error: Some("hidden diagnostic".into()),
                 next_retry_at: None,
+                retry_attempts: 0,
+                diagnostics: None,
+                last_fault: None,
             });
         }
         let rates = HashMap::from([(tunnels[0].id, (1024.0, 2048.0))]);

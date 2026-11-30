@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tunnelwarden-core", "src-tauri"]
+members = ["crates/tunnelwarden-core", "crates/tunnelwarden-tests", "src-tauri"]
 resolver = "2"
 exclude = ["vendor/oryxis-ssh"]
 

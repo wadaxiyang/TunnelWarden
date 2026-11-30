@@ -22,6 +22,24 @@ adaptation. See its PROVENANCE.md, LICENSE and the checked source diff in
 
 ### Application source provenance
 
+2026-11-30: `vendor/oryxis-ssh/src/engine/forward_health.rs` adapts the probe
+loop from `crates/oryxis-ssh/src/engine/net_quality.rs` and lifetime ownership
+from `engine/transport.rs`; setup deadlines follow `engine/session.rs`.
+All sources remain at `16ad2af83b424780ff60b6420a6c20a3b30c7143`.
+See `vendor/oryxis-ssh/PROVENANCE.md` for the health/deadline adaptations.
+`crates/tunnelwarden-tests/src/lib.rs` adapts the throwaway fixture key and
+in-process server setup from `crates/oryxis-ssh/src/sftp_harness.rs` and
+`partial_auth_tests.rs` at the same SHA. Its fault proxy and recovery scenarios
+are test-only TunnelWarden additions. The application runtime retains Oryxis'
+retry map and backoff; changes add diagnostics and await recovery cleanup.
+
+2026-11-30: `crates/tunnelwarden-core/src/journal.rs` adapts the append-only
+file sink and rotation from `crates/oryxis-app/src/logging.rs` at
+`16ad2af83b424780ff60b6420a6c20a3b30c7143`. TunnelWarden uses an instance-owned
+JSONL journal, rotates continuously across four 5 MiB files, exports bounded
+cross-process history and reports I/O failures. Application-specific structured
+tracing collection reuses the existing Oryxis redaction code.
+
 Consolidated 2026-10-14. All Oryxis paths below are relative to the upstream
 repository at `16ad2af83b424780ff60b6420a6c20a3b30c7143`. Original copyright,
 license headers, and modification dates remain beside the adapted source.

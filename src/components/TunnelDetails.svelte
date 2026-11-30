@@ -2,6 +2,7 @@
   import { t as translateText, locale } from '../i18n';
   import { onMount } from 'svelte';
   import Modal from './Modal.svelte';
+  import LogDetails from './LogDetails.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { endpoint, errorText, type Host, type Tunnel, type RuntimeTunnel, type LogEntry, type TrafficSample } from '../types';
   import { appendPoint, rateBetween, formatBytes, formatRate, linePath, type Rate, type TrafficPoint } from '../traffic';
@@ -12,6 +13,7 @@
   } = $props();
   let host = $derived(hosts.find(h => h.id === tunnel.host_id));
   let status = $derived(runtimeState?.status ?? 'stopped');
+  let health = $derived(runtimeState?.diagnostics);
   let activity = $derived(logs.filter(e => e.tunnel_id === tunnel.id).reverse());
   let sample = $state<TrafficSample | null>(null);
   let rate = $state<Rate | null>(null);
@@ -97,6 +99,26 @@
     <dt>{$translateText("Configured jump route")}</dt><dd>{host?.jump_chain.length ? host.jump_chain.map(id => hosts.find(h => h.id === id)?.name ?? $translateText("Missing host")).join(' → ') : $translateText("Direct connection")}</dd>
     <dt>{$translateText("Auto-start")}</dt><dd>{tunnel.auto_start ? $translateText("Enabled at app startup") : $translateText("Disabled")}</dd>
   </dl></section>
+  {#if health}
+    <section class="detail-section"><h2>{$translateText('SSH connection health')}</h2>
+      {#if health.probe_error}<p class="notice">{$translateText('SSH probe has failed {count} time(s). Three consecutive timeouts mark the connection unhealthy; recovery follows your reconnect setting.', { count: health.consecutive_failures })} {$translateText(health.probe_error)}</p>{/if}
+      <dl>
+        <dt>{$translateText('Connection uptime')}</dt><dd>{$translateText('{seconds} s connected', { seconds: health.connection_uptime_seconds.toLocaleString($locale) })}</dd>
+        <dt>{$translateText('Last SSH response')}</dt><dd>{health.last_response_ago_seconds === null ? $translateText('Waiting for first health probe') : $translateText('{seconds} seconds ago', { seconds: health.last_response_ago_seconds })}</dd>
+        <dt>{$translateText('SSH round trip')}</dt><dd>{health.last_rtt_ms === null ? '—' : `${health.last_rtt_ms} ms`}</dd>
+        <dt>{$translateText('Pending requests')}</dt><dd>{health.pending_requests}</dd>
+        <dt>{$translateText('Active streams')}</dt><dd>{health.active_streams}</dd>
+        <dt>{$translateText('Failed or cancelled requests')}</dt><dd>{health.requests_failed_or_cancelled} / {health.requests_started}</dd>
+      </dl>
+      <p class="hint">{$translateText('Checks the shared SSH connection every 15 seconds. A healthy SSH connection does not prove the destination service is reachable.')}</p>
+    </section>
+  {/if}
+  {#if runtimeState?.last_fault}
+    <details class="fault-details"><summary>{$translateText('Last fault (retained after recovery)')}</summary>
+      <p><time datetime={runtimeState.last_fault.timestamp}>{new Date(runtimeState.last_fault.timestamp).toLocaleString($locale)}</time> · {$translateText(runtimeState.last_fault.reason)}</p>
+      {#if runtimeState.last_fault.diagnostics}<pre>{JSON.stringify(runtimeState.last_fault.diagnostics, null, 2)}</pre>{/if}
+    </details>
+  {/if}
       {:else if tab === 'Traffic'}
 <section class="detail-section" aria-labelledby="traffic-heading">
     <div class="section-heading"><h2 id="traffic-heading">{$translateText("Live traffic")}</h2><span class="muted">{paused ? $translateText("Paused while hidden") : sampleError ? $translateText("Sample unavailable") : !ready ? $translateText("Loading…") : status !== 'running' ? $translateText("No active forward") : !rate ? $translateText("Taking first sample…") : $translateText("Updates every second")}</span></div>
@@ -121,8 +143,8 @@
   </section>
       {:else}
 <section class="detail-section" aria-labelledby="history-heading"><div class="section-heading"><h2 id="history-heading">{$translateText("State & activity history")}</h2><label>{$translateText("Show")}<select bind:value={historyLevel} onchange={() => historyPage = 0}><option value="all">{$translateText("All activity")}</option><option value="error">{$translateText("Errors only")}</option></select></label></div>
-    <p class="hint">{$translateText("This app session only · drawn from the latest 1,000 application log entries. Reopening the interface retains activity; quitting the app clears it. Newest first.")}</p>
-    {#if !filteredActivity.length}<p class="history-empty">{historyLevel === 'error' ? $translateText("No retained errors for this tunnel.") : $translateText("No retained activity for this tunnel yet.")}</p>{:else}<ol class="activity-timeline">{#each filteredActivity.slice(historyPage * historySize, (historyPage + 1) * historySize) as entry (entry.id)}<li><time datetime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString($locale)}</time><span class="log-level" class:error-level={entry.level === 'error'}>{$translateText(entry.level)}</span><p>{$translateText(entry.message)}</p></li>{/each}</ol><div class="history-pagination"><button disabled={historyPage === 0} onclick={() => historyPage--}>{$translateText("Newer")}</button><span class="muted">{$translateText("Page {page} of {pages}", { page: historyPage + 1, pages: Math.max(1, Math.ceil(filteredActivity.length / historySize)) })}</span><button disabled={(historyPage + 1) * historySize >= filteredActivity.length} onclick={() => historyPage++}>{$translateText("Older")}</button></div>{/if}
+    <p class="hint">{$translateText("Latest 1,000 retained log entries, including previous app sessions. Export diagnostics for the full retained journal. Newest first.")}</p>
+    {#if !filteredActivity.length}<p class="history-empty">{historyLevel === 'error' ? $translateText("No retained errors for this tunnel.") : $translateText("No retained activity for this tunnel yet.")}</p>{:else}<ol class="activity-timeline">{#each filteredActivity.slice(historyPage * historySize, (historyPage + 1) * historySize) as entry (entry.id)}<li><time datetime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString($locale)}</time><span class="log-level" class:error-level={entry.level === 'error'}>{$translateText(entry.level)}</span><div><p>{$translateText(entry.message)}</p><LogDetails {entry} /></div></li>{/each}</ol><div class="history-pagination"><button disabled={historyPage === 0} onclick={() => historyPage--}>{$translateText("Newer")}</button><span class="muted">{$translateText("Page {page} of {pages}", { page: historyPage + 1, pages: Math.max(1, Math.ceil(filteredActivity.length / historySize)) })}</span><button disabled={(historyPage + 1) * historySize >= filteredActivity.length} onclick={() => historyPage++}>{$translateText("Older")}</button></div>{/if}
   </section>
       {/if}
     </div>
