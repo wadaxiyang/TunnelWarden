@@ -7,7 +7,7 @@ repository = "https://github.com/wilsonglasser/oryxis"
 
 [dependencies]
 oryxis-core = { git = "https://github.com/wilsonglasser/oryxis.git", rev = "16ad2af83b424780ff60b6420a6c20a3b30c7143" }
-russh = { version = "0.62.5", features = ["des"] }
+russh = { version = "=0.65.4", features = ["des"] }
 russh-sftp = "2.4"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

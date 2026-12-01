@@ -72,6 +72,33 @@ pub(crate) type RemoteRoutes = std::collections::HashMap<
 /// `Drop` must be able to remove its route.
 pub(crate) type RemoteRouteMap = Arc<std::sync::Mutex<RemoteRoutes>>;
 
+// Modified 2026-12-01: own a remote bind reservation from the first SSH
+// request through confirmed cancellation. A stale Drop must never erase
+// a replacement route on the same connection.
+pub(crate) struct RemoteRegistration {
+    routes: RemoteRouteMap,
+    key: (String, u16),
+    health: Arc<ForwardHealth>,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl RemoteRegistration {
+    fn release(&self) {
+        if !self.released.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            lock_routes(&self.routes).remove(&self.key);
+        }
+    }
+}
+
+impl Drop for RemoteRegistration {
+    fn drop(&mut self) {
+        if !self.released.load(std::sync::atomic::Ordering::Acquire) {
+            self.health.invalidate("Remote listener release was not confirmed");
+            self.release();
+        }
+    }
+}
+
 /// Lock a `RemoteRouteMap`, riding through poison (the map holds plain
 /// data; a panicked holder can't leave it inconsistent).
 pub(crate) fn lock_routes(routes: &RemoteRouteMap) -> std::sync::MutexGuard<'_, RemoteRoutes> {
@@ -213,14 +240,8 @@ pub struct ForwardSession {
     // `cancel()`. A `watch::Sender` is single-producer and not `Clone`, so
     // the shared reference is the Arc.
     pub(crate) cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
-    pub(crate) _tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// For `-R` only: the server-side bind that must be released with
-    /// `cancel_tcpip_forward` on stop. `None` for `-L` / `-D`.
-    pub(crate) remote_bind: Option<(String, u16)>,
-    /// For `-R` on a shared connection: this rule's entry in the
-    /// connection's routing table, removed on cancel/drop so a later
-    /// rule can reclaim the bind. `None` for `-L` / `-D`.
-    pub(crate) remote_route: Option<(RemoteRouteMap, (String, u16))>,
+    pub(crate) listener: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) remote: Option<RemoteRegistration>,
 }
 
 impl ForwardSession {
@@ -237,7 +258,9 @@ impl ForwardSession {
     pub fn failure_reason(&self) -> Option<String> {
         if let Some(reason) = self.health().and_then(|h| h.terminal_error) { return Some(reason); }
         if self.is_cancelled() { return Some("Forward was cancelled".into()); }
-        if self._tasks.iter().any(|task| task.is_finished()) { return Some("Forward listener task exited".into()); }
+        if self.listener.try_lock().is_ok_and(|task| task.as_ref().is_none_or(|t| t.is_finished())) {
+            return Some("Forward listener task exited".into());
+        }
         self.handle.is_closed().then(|| "SSH connection closed".into())
     }
 
@@ -249,9 +272,19 @@ impl ForwardSession {
     /// Stop the forward: signal cancellation to all tasks and, for `-R`,
     /// ask the server to release its listener. Idempotent.
     pub async fn cancel(&self) {
-        let _ = self.cancel_tx.send(true);
-        self.remove_remote_route();
-        if let (ForwardHandle::Standalone(handle), Some((host, port))) = (&self.handle, &self.remote_bind) {
+        self.cancel_tx.send_replace(true);
+        // Serialise concurrent stops. Keep the JoinHandle in the session
+        // across await so cancelling a Stop caller cannot detach the listener.
+        let mut listener = self.listener.lock().await;
+        if let Some(task) = listener.as_mut() {
+            let _ = task.await;
+            *listener = None;
+        }
+        if let (ForwardHandle::Standalone(handle), Some(remote)) = (&self.handle, &self.remote) {
+            if remote.released.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let (host, port) = &remote.key;
             let result = tokio::time::timeout(
                 FORWARD_OPERATION_TIMEOUT,
                 handle.cancel_tcpip_forward(host.clone(), *port as u32),
@@ -259,19 +292,10 @@ impl ForwardSession {
             if !matches!(result, Ok(Ok(()))) {
                 // The server bind may still exist. Retire the shared transport
                 // rather than reuse an ambiguous remote-forward registration.
-                if let Some(health) = &self.health { health.invalidate("Remote forward cancellation failed or timed out"); }
+                remote.health.invalidate("Remote forward cancellation failed or timed out");
                 tracing::warn!(stage = "remote_cancel", ?result, "Remote listener release was not confirmed; shared connection will be retired");
             }
-        }
-    }
-
-    /// Unregister this rule's `-R` route from the shared connection's
-    /// routing table (no-op for `-L` / `-D`). Runs before the server-side
-    /// release so a channel racing the teardown is rejected, not routed
-    /// into a drain that is going away.
-    fn remove_remote_route(&self) {
-        if let Some((routes, key)) = &self.remote_route {
-            lock_routes(routes).remove(key);
+            remote.release();
         }
     }
 
@@ -301,7 +325,6 @@ impl Drop for ForwardSession {
         // even if `cancel()` was never awaited. The `-R` server-side release
         // needs an await, so callers that care should `cancel().await` first.
         let _ = self.cancel_tx.send(true);
-        self.remove_remote_route();
     }
 }
 
@@ -366,9 +389,8 @@ impl ForwardConn {
                     traffic,
                     handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     cancel_tx,
-                    _tasks: vec![task],
-                    remote_bind: None,
-                    remote_route: None,
+                    listener: tokio::sync::Mutex::new(Some(task)),
+                    remote: None,
                 })
             }
             ForwardKind::Remote => {
@@ -387,6 +409,12 @@ impl ForwardConn {
                     }
                     routes.insert(key.clone(), tx);
                 }
+                let remote = RemoteRegistration {
+                    routes: Arc::clone(&self.remote_routes),
+                    key,
+                    health: Arc::clone(&self.health),
+                    released: false.into(),
+                };
                 // Ask the server to listen on `listen_host:listen_port` and
                 // tunnel inbound connections back to us. A denied request
                 // (e.g. `AllowTcpForwarding no`) fails the toggle.
@@ -395,10 +423,10 @@ impl ForwardConn {
                     self.handle.tcpip_forward(rule.listen_host.clone(), rule.listen_port as u32),
                 ).await;
                 if !matches!(requested, Ok(Ok(_))) {
-                    lock_routes(&self.remote_routes).remove(&key);
                     if requested.is_err() {
                         self.health.invalidate("Remote forward request timed out; server bind is uncertain");
                     }
+                    remote.release();
                     return Err(SshError::Channel(format!(
                         "remote forward request failed or timed out: {requested:?}"
                     )));
@@ -437,9 +465,8 @@ impl ForwardConn {
                     traffic,
                     handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     cancel_tx,
-                    _tasks: vec![task],
-                    remote_bind: Some(key.clone()),
-                    remote_route: Some((Arc::clone(&self.remote_routes), key)),
+                    listener: tokio::sync::Mutex::new(Some(task)),
+                    remote: Some(remote),
                 })
             }
             ForwardKind::Dynamic => {
@@ -461,9 +488,8 @@ impl ForwardConn {
                     traffic,
                     handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     cancel_tx,
-                    _tasks: vec![task],
-                    remote_bind: None,
-                    remote_route: None,
+                    listener: tokio::sync::Mutex::new(Some(task)),
+                    remote: None,
                 })
             }
         }

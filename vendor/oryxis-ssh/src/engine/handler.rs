@@ -1,3 +1,6 @@
+// Modified 2026-12-01 for TunnelWarden: adapt the pinned Oryxis host-key
+// callback to russh's distinct raw-key and host-certificate variants.
+// Source: crates/oryxis-ssh/src/engine/handler.rs at 16ad2af83b424780ff60b6420a6c20a3b30c7143.
 use super::*;
 
 pub(crate) struct ClientHandler {
@@ -83,7 +86,12 @@ impl client::Handler for ClientHandler {
         Ok(())
     }
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, identity: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        let russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } = identity else {
+            // The known-hosts model pins raw keys; there is no host CA store.
+            tracing::warn!("SSH host certificates are not configured for this connection");
+            return Ok(false);
+        };
         let key_type = key.algorithm().to_string();
         let fingerprint = key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string();
 
@@ -210,10 +218,10 @@ impl client::Handler for ClientHandler {
             route_lookup(
                 &lock_routes(routes),
                 connected_address,
-                connected_port as u16,
+                u16::try_from(connected_port).ok()?,
             )
         });
-        match sink {
+        match sink.filter(|sink| !sink.is_closed()) {
             Some(sink) => {
                 // Confirm before the handoff: the drain task reads the
                 // channel as soon as it arrives.

@@ -101,7 +101,14 @@
   </dl></section>
   {#if health}
     <section class="detail-section"><h2>{$translateText('SSH connection health')}</h2>
-      {#if health.probe_error}<p class="notice">{$translateText('SSH probe has failed {count} time(s). Three consecutive timeouts mark the connection unhealthy; recovery follows your reconnect setting.', { count: health.consecutive_failures })} {$translateText(health.probe_error)}</p>{/if}
+      {#if health.probe_error}
+        <p class="notice">
+          {#if health.consecutive_failures > 0}
+            {$translateText('SSH probe has failed {count} time(s). Three consecutive timeouts mark the connection unhealthy; recovery follows your reconnect setting.', { count: health.consecutive_failures })}
+          {/if}
+          {$translateText(health.probe_error)}
+        </p>
+      {/if}
       <dl>
         <dt>{$translateText('Connection uptime')}</dt><dd>{$translateText('{seconds} s connected', { seconds: health.connection_uptime_seconds.toLocaleString($locale) })}</dd>
         <dt>{$translateText('Last SSH response')}</dt><dd>{health.last_response_ago_seconds === null ? $translateText('Waiting for first health probe') : $translateText('{seconds} seconds ago', { seconds: health.last_response_ago_seconds })}</dd>

@@ -301,9 +301,8 @@ impl SshEngine {
                 traffic,
                 handle: ForwardHandle::Session(shared),
                 cancel_tx,
-                _tasks: vec![task],
-                remote_bind: None,
-                remote_route: None,
+                listener: tokio::sync::Mutex::new(Some(task)),
+                remote: None,
             },
             local_port,
         ))

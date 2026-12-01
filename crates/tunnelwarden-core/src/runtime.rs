@@ -8,6 +8,8 @@
 // Modified 2026-11-30: diagnostic spans/snapshots, probe/listener evidence and
 // awaited recovery cleanup. Retain the upstream starting set and retry ladder.
 //! The Oryxis standalone registry, shared host connections and retry ladder.
+// Modified 2026-12-01: settle cancelled host dials before servicing new
+// requests, and kick other retries only after a forward can actually attach.
 
 use crate::dto::{
     RuntimeSnapshot, RuntimeTunnel, TunnelDiagnostics, TunnelFault, TunnelStatus, TunnelTraffic,
@@ -324,19 +326,15 @@ impl RuntimeState {
         // with another host before this dial completes. Withdraw its queued
         // host association too, so the old connection cannot attach the edited
         // rule. A fresh Start queues its intent on the current host normally.
-        for connection in self.forward_conns.values_mut() {
-            if let PfHostConn::Connecting { pending } = connection {
-                pending.retain(|rule| *rule != id);
-            }
-        }
-        if let Some(rule) = self.port_forward_rules.iter().find(|r| r.id == id) {
-            let host_id = rule.host_id;
-            if !self
-                .port_forward_rules
-                .iter()
-                .any(|r| r.host_id == host_id && self.port_forward_starting.contains(&r.id))
-            {
-                self.dialer.cancel_prompts(host_id);
+        for (host, connection) in &mut self.forward_conns {
+            if let PfHostConn::Connecting { pending, cancel } = connection {
+                pending.retain(|(rule, _)| *rule != id);
+                if pending.is_empty()
+                    && let Some(cancel) = cancel.take()
+                {
+                    self.dialer.cancel_prompts(*host);
+                    let _ = cancel.send(());
+                }
             }
         }
         // A manual stop must never resurrect on a later retry tick.
@@ -387,6 +385,7 @@ impl RuntimeState {
                             self.active_forwards.insert(id, session);
                             self.port_forward_retry.remove(&id);
                             self.errors.remove(&id);
+                            return self.pf_kick_pending_retries();
                         } else {
                             // A stopped/deleted -R must release its server bind,
                             // even when siblings keep the shared connection up.
@@ -498,22 +497,34 @@ impl RuntimeState {
             Some(PfHostConn::Up(_)) => {
                 self.forward_conns.remove(&host_id);
             }
-            Some(PfHostConn::Connecting { pending }) => {
-                if !pending.contains(&id) {
-                    pending.push(id);
-                }
+            Some(PfHostConn::Connecting { pending, .. }) => {
+                pending.push((id, boot_auto_start));
                 self.port_forward_starting.insert(id);
                 return Task::none();
             }
             None => {}
         }
         self.port_forward_starting.insert(id);
-        self.forward_conns
-            .insert(host_id, PfHostConn::Connecting { pending: vec![id] });
+        let (cancel, cancelled) = oneshot::channel();
+        self.forward_conns.insert(
+            host_id,
+            PfHostConn::Connecting {
+                pending: vec![(id, boot_auto_start)],
+                cancel: Some(cancel),
+            },
+        );
         let attempt_id = Uuid::new_v4();
         tracing::info!(%host_id, %attempt_id, tunnel_id = %id, stage = "dial", unattended = boot_auto_start, "Starting SSH connection attempt");
+        let dial = self.dialer.connect(host_id, boot_auto_start);
         Task::perform(
-            self.dialer.connect(host_id, boot_auto_start).instrument(
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => Err("Connection cancelled".into()),
+                    result = dial => result,
+                }
+            }
+            .instrument(
                 tracing::info_span!("ssh_connect", %host_id, %attempt_id, stage = "connect"),
             ),
             move |r| Message::ConnReady(host_id, r),
@@ -563,7 +574,21 @@ impl RuntimeState {
         res: Result<ForwardConn, String>,
     ) -> Task<Message> {
         let pending = match self.forward_conns.remove(&host_id) {
-            Some(PfHostConn::Connecting { pending }) => pending,
+            Some(PfHostConn::Connecting {
+                pending,
+                cancel: None,
+            }) => {
+                // Requests queued after the last Stop belong to a fresh dial.
+                // The old future (including its prompt guard) has now dropped.
+                let mut tasks = Vec::new();
+                for (id, unattended) in pending {
+                    if self.port_forward_starting.remove(&id) {
+                        tasks.push(self.start_port_forward(id, unattended));
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Some(PfHostConn::Connecting { pending, .. }) => pending,
             // One dial per host at a time, so this can only be a stray
             // late completion; keep whatever state superseded it.
             Some(up @ PfHostConn::Up(_)) => {
@@ -579,6 +604,7 @@ impl RuntimeState {
                 // record of intent here.
                 let due: Vec<Uuid> = pending
                     .into_iter()
+                    .map(|(id, _)| id)
                     .filter(|rid| self.port_forward_starting.contains(rid))
                     .collect();
                 if due.is_empty() {
@@ -586,16 +612,11 @@ impl RuntimeState {
                     // connection drop and close.
                     return Task::none();
                 }
-                let mut tasks: Vec<Task<Message>> = due
+                let tasks: Vec<Task<Message>> = due
                     .iter()
                     .map(|rid| self.attach_port_forward_task(fconn.clone(), *rid))
                     .collect();
                 self.forward_conns.insert(host_id, PfHostConn::Up(fconn));
-                // This dial proves the route is back: pull every other
-                // pending forward off its backoff too (issue #144). The
-                // rules attaching above are still in
-                // `port_forward_starting`, so the kick skips them.
-                tasks.push(self.pf_kick_pending_retries());
                 Task::batch(tasks)
             }
             Err(e) => {
@@ -605,6 +626,7 @@ impl RuntimeState {
                 // the stop just cleared.
                 let due: Vec<_> = pending
                     .into_iter()
+                    .map(|(id, _)| id)
                     .filter(|rid| self.port_forward_starting.contains(rid))
                     .collect();
                 // TunnelWarden IPC adaptation (2026-09-29): queued failures
@@ -748,7 +770,10 @@ impl RuntimeState {
     /// network is back).
     fn pf_reissue_pending_now(&mut self) -> Task<Message> {
         let now = Instant::now();
-        for retry in self.port_forward_retry.values_mut() {
+        for (id, retry) in &mut self.port_forward_retry {
+            if self.port_forward_starting.contains(id) || self.stop_waiters.contains_key(id) {
+                continue;
+            }
             retry.next_at = now;
             // New conditions, fresh ladder: a forward that fails again
             // from here starts back at the short intervals instead of
@@ -829,7 +854,12 @@ impl RuntimeState {
 pub(crate) enum PfHostConn {
     /// A dial for this host is in flight; rules toggled on meanwhile
     /// queue here and attach when `PortForwardConnReady` lands.
-    Connecting { pending: Vec<Uuid> },
+    Connecting {
+        pending: Vec<(Uuid, bool)>,
+        // None while the cancelled dial is unwinding. Any pending requests
+        // then carry the interactive/unattended intent for its replacement.
+        cancel: Option<oneshot::Sender<()>>,
+    },
     /// The connection is up; further rules attach onto it immediately.
     Up(ForwardConn),
 }
@@ -990,7 +1020,8 @@ mod tests {
         state.forward_conns.insert(
             r.host_id,
             PfHostConn::Connecting {
-                pending: vec![r.id],
+                pending: vec![(r.id, false)],
+                cancel: Some(oneshot::channel().0),
             },
         );
         let queued = state.handle_message(Message::ConnReady(r.host_id, Err("old dial".into())));
@@ -1017,7 +1048,8 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         state.stop_port_forward(r.id, tx);
         assert!(rx.await.unwrap().is_ok());
-        let Some(PfHostConn::Connecting { pending }) = state.forward_conns.get(&r.host_id) else {
+        let Some(PfHostConn::Connecting { pending, .. }) = state.forward_conns.get(&r.host_id)
+        else {
             panic!("old dial remains in flight")
         };
         assert!(pending.is_empty());

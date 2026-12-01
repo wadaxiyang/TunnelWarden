@@ -372,9 +372,8 @@ impl SshSession {
             traffic,
             handle: ForwardHandle::Session(handle),
             cancel_tx,
-            _tasks: vec![task],
-            remote_bind: None,
-            remote_route: None,
+            listener: tokio::sync::Mutex::new(Some(task)),
+            remote: None,
         })
     }
 

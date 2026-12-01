@@ -63,6 +63,8 @@ impl ForwardHealth {
                 tokio::time::sleep(FORWARD_PROBE_INTERVAL).await;
                 let start = Instant::now();
                 let outcome = tokio::time::timeout(FORWARD_PROBE_TIMEOUT, handle.send_ping()).await;
+                // A closing session may drop the ping reply sender as it exits.
+                let outcome = if handle.is_closed() { Ok(Err(russh::Error::Disconnect)) } else { outcome };
                 let mut state = task_state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.terminal_error.is_some() { return; }
                 match outcome {

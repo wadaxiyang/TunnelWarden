@@ -86,3 +86,18 @@ the probe, channel opens and remote bind requests can now await their own SSH
 replies concurrently. Previously a slow channel open held the handle mutex,
 consuming the probe deadline and delaying other rules on that host.
 Session-owned callback forwards in `engine/session.rs` retain the upstream lock.
+
+## 2026-12-01: slow consumers, shutdown and SSH dependency security
+
+SSH health probes retain their normal deadline while a local writer is
+blocked. The Oryxis russh flow-control patch supplies independent receive
+windows and bounded delivery for each channel. Its source and rebase are
+documented in `THIRD_PARTY_NOTICES.md`.
+The listener owner awaits cancellation, and a remote bind reservation covers
+registration through server-confirmed release. Remote dispatch checks the
+reported port and the lifetime of the destination queue.
+
+The crate now uses russh 0.65.4, including its client channel validation and
+host-key negotiation fixes. The host-key callback continues to verify the
+pinned raw key and declines host certificates. The matching vault dependency
+adaptation is documented in `THIRD_PARTY_NOTICES.md`.

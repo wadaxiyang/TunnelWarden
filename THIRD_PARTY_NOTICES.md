@@ -61,9 +61,35 @@ license headers, and modification dates remain beside the adapted source.
 | `upstream/oryxis-app-reference/` | `crates/oryxis-app/src/` paths listed in that directory's README | Pinned reference copies for reviewing and adapting standalone forwarding behavior; not linked into the application. |
 | `vendor/oryxis-ssh/` | `crates/oryxis-ssh/` | Complete pinned crate, including upstream tests; manifest adaptation and passive per-forward traffic counters. See `vendor/oryxis-ssh/PROVENANCE.md` and the reviewed patch. |
 
-`oryxis-core` and the `oryxis-vault::import_key` API are used directly from the
-same pinned revision. Key import follows upstream
+`oryxis-core` and the `oryxis-vault::import_key` API use the same pinned
+revision. On 2026-12-01 TunnelWarden copied `crates/oryxis-vault/**` to
+`vendor/oryxis-vault/**`, preserving the upstream paths, tests and fixture
+licenses from `16ad2af83b424780ff60b6420a6c20a3b30c7143`. Its manifest
+resolves the original workspace settings locally and aligns ssh-key and argon2
+with russh 0.65.4. The PEM reader and its fixture test use the current RSA
+type name. The full adaptation is in `upstream/oryxis-vault-dependencies.patch`.
+Key import follows upstream
 `crates/oryxis-app/src/dispatch_keys/import.rs`; no vault database or custom
 decryption implementation is introduced. Application forms and connection
 adapters were reviewed against upstream `state/forms.rs`,
 `views/port_forwards.rs`, and `connect_methods.rs`.
+
+## russh per-channel flow control (2026-12-01)
+
+TunnelWarden incorporates the Apache-2.0 russh library in `vendor/russh`
+and retains its license in `vendor/russh/LICENSE.txt`. Oryxis commit
+`c8a8416d754033ac025d19d61b397888884d3f16` pins its russh fork at
+`55a0189e42b28773f6cbed2dfa09d07355ff7b9a` in Cargo.lock. That fork
+changes receive-window replenishment, per-channel delivery and sender-side
+window accounting. Logs and probes use the existing SSH connection.
+
+To reproduce the source, merge that [Oryxis fork revision](https://github.com/wilsonglasser/russh/commit/55a0189e42b28773f6cbed2dfa09d07355ff7b9a)
+into official [russh v0.65.4](https://github.com/Eugeny/russh/releases/tag/v0.65.4)
+(`4977b1afba8802137ac93f3e2c8bf916c35f437c`). The one conflict is the
+`VerifiedPublicKey` type spelling in `russh/tests/test_window_adjust.rs`.
+Keep the release's imported spelling. The resulting Git tree is
+`9ee7813a8772a97bcc545303f99a52a6f31168be`. Copy its `russh/src`,
+`russh/benches`, `russh/examples`, `russh/tests` and root license. Use
+the README and standalone manifest from the official 0.65.4 crate package,
+enabling automatic test discovery for the fork's integration tests.
+`scripts/verify-vendor.py` checks these files and the active Cargo resolution.

@@ -59,7 +59,7 @@ A few things to keep in mind:
 - External access to remote forwards depends on the SSH server's forwarding policy, `GatewayPorts`, firewall, and network configuration.
 - Encrypted private keys must be unlocked again after fully quitting the application. An unlocked external SSH agent can be used for unattended startup.
 - Traffic charts collect samples only while the details page is open and clear when you leave it. Activity logs survive application restarts; the interface shows the latest 1,000 entries, and diagnostics export includes the retained journal (four files of up to 5 MiB each). The live last-fault panel lasts for the current process; its logged evidence is retained on disk.
-- SSH health probes wait 15 seconds between checks and allow 10 seconds for a response. Three consecutive timeouts mark a connection unhealthy; transport closure can be detected sooner. Recovery follows the auto-reconnect setting and existing backoff. Request setup is bounded to 15 seconds; healthy idle streams are not timed out. A healthy SSH connection does not prove that the destination service is available.
+- SSH health probes wait 15 seconds between checks and allow 10 seconds for a reply. Three consecutive timeouts mark a connection unhealthy. A local client that pauses reading uses up its own SSH channel’s receive window. Other channels and probes keep running on the same connection. Reading again allows the paused transfer to continue. If the network goes silent while a reader is paused, the usual probe deadlines and reconnect policy still apply. Forward requests have a 15-second setup timeout. Healthy idle streams can stay open indefinitely.
 - Logs exclude credentials and private keys but can contain addresses and server error details. Review exported diagnostics before sharing.
 
 ## Development
@@ -112,6 +112,8 @@ src-tauri/                   Tauri commands, events, tray, and desktop integrati
 crates/tunnelwarden-core/    Tunnel runtime, configuration, credentials, and application logic
 crates/tunnelwarden-tests/   Test-only SSH server and network fault fixtures
 vendor/oryxis-ssh/           Pinned SSH engine with traffic and health patches
+vendor/oryxis-vault/         Pinned key import code with SSH dependency compatibility changes
+vendor/russh/                SSH transport with Oryxis per-channel flow control
 upstream/                   Oryxis application reference source and patch records
 scripts/                    Build checks, license collection, and release tools
 ```

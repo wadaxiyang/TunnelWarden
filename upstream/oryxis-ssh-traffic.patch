@@ -11,7 +11,7 @@
 -oryxis-core = { workspace = true }
 -russh = { workspace = true }
 +oryxis-core = { git = "https://github.com/wilsonglasser/oryxis.git", rev = "16ad2af83b424780ff60b6420a6c20a3b30c7143" }
-+russh = { version = "0.62.5", features = ["des"] }
++russh = { version = "=0.65.4", features = ["des"] }
  russh-sftp = "2.4"
 -tokio = { workspace = true }
 -tracing = { workspace = true }
@@ -705,7 +705,7 @@
 +<https://www.gnu.org/licenses/>.
 --- a/PROVENANCE.md
 +++ b/PROVENANCE.md
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,103 @@
 +# Pinned Oryxis SSH with forwarding diagnostics
 +
 +Source: https://github.com/wilsonglasser/oryxis
@@ -794,6 +794,21 @@
 +replies concurrently. Previously a slow channel open held the handle mutex,
 +consuming the probe deadline and delaying other rules on that host.
 +Session-owned callback forwards in `engine/session.rs` retain the upstream lock.
++
++## 2026-12-01: slow consumers, shutdown and SSH dependency security
++
++SSH health probes retain their normal deadline while a local writer is
++blocked. The Oryxis russh flow-control patch supplies independent receive
++windows and bounded delivery for each channel. Its source and rebase are
++documented in `THIRD_PARTY_NOTICES.md`.
++The listener owner awaits cancellation, and a remote bind reservation covers
++registration through server-confirmed release. Remote dispatch checks the
++reported port and the lifetime of the destination queue.
++
++The crate now uses russh 0.65.4, including its client channel validation and
++host-key negotiation fixes. The host-key callback continues to verify the
++pinned raw key and declines host certificates. The matching vault dependency
++adaptation is documented in `THIRD_PARTY_NOTICES.md`.
 --- a/src/engine/connect.rs
 +++ b/src/engine/connect.rs
 @@ -1,3 +1,7 @@
@@ -820,7 +835,7 @@
          );
          tracing::info!(
              "forward(-L ephemeral) 127.0.0.1:{} -> {}:{} up",
-@@ -291,7 +297,9 @@
+@@ -291,11 +297,12 @@
          );
          Ok((
              ForwardSession {
@@ -829,9 +844,15 @@
 +                traffic,
 +                handle: ForwardHandle::Session(shared),
                  cancel_tx,
-                 _tasks: vec![task],
-                 remote_bind: None,
-@@ -321,11 +329,22 @@
+-                _tasks: vec![task],
+-                remote_bind: None,
+-                remote_route: None,
++                listener: tokio::sync::Mutex::new(Some(task)),
++                remote: None,
+             },
+             local_port,
+         ))
+@@ -321,11 +328,22 @@
      ) -> Result<ForwardConn, SshError> {
          let routes: RemoteRouteMap = Arc::default();
          self.remote_routes = Some(Arc::clone(&routes));
@@ -859,7 +880,7 @@
      }
 --- a/src/engine/forward_health.rs
 +++ b/src/engine/forward_health.rs
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,172 @@
 +// Copyright (C) 2026 Wilson Glasser and Oryxis contributors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +// Adapted 2026-11-30 for TunnelWarden from engine/net_quality.rs
@@ -925,6 +946,8 @@
 +                tokio::time::sleep(FORWARD_PROBE_INTERVAL).await;
 +                let start = Instant::now();
 +                let outcome = tokio::time::timeout(FORWARD_PROBE_TIMEOUT, handle.send_ping()).await;
++                // A closing session may drop the ping reply sender as it exits.
++                let outcome = if handle.is_closed() { Ok(Err(russh::Error::Disconnect)) } else { outcome };
 +                let mut state = task_state.lock().unwrap_or_else(|e| e.into_inner());
 +                if state.terminal_error.is_some() { return; }
 +                match outcome {
@@ -1092,7 +1115,41 @@
  
  /// The routing table proper: (bind address, bind port) as requested via
  /// `tcpip_forward` -> the drain of the `-R` rule that owns that
-@@ -88,7 +136,7 @@
+@@ -23,6 +71,33 @@
+ /// lookup/edit with no await while held, and `ForwardSession`'s (sync)
+ /// `Drop` must be able to remove its route.
+ pub(crate) type RemoteRouteMap = Arc<std::sync::Mutex<RemoteRoutes>>;
++
++// Modified 2026-12-01: own a remote bind reservation from the first SSH
++// request through confirmed cancellation. A stale Drop must never erase
++// a replacement route on the same connection.
++pub(crate) struct RemoteRegistration {
++    routes: RemoteRouteMap,
++    key: (String, u16),
++    health: Arc<ForwardHealth>,
++    released: std::sync::atomic::AtomicBool,
++}
++
++impl RemoteRegistration {
++    fn release(&self) {
++        if !self.released.swap(true, std::sync::atomic::Ordering::AcqRel) {
++            lock_routes(&self.routes).remove(&self.key);
++        }
++    }
++}
++
++impl Drop for RemoteRegistration {
++    fn drop(&mut self) {
++        if !self.released.load(std::sync::atomic::Ordering::Acquire) {
++            self.health.invalidate("Remote listener release was not confirmed");
++            self.release();
++        }
++    }
++}
+ 
+ /// Lock a `RemoteRouteMap`, riding through poison (the map holds plain
+ /// data; a panicked holder can't leave it inconsistent).
+@@ -88,7 +163,7 @@
          let remote_port = fwd.remote_port;
          let local_port = fwd.local_port;
  
@@ -1101,7 +1158,7 @@
              loop {
                  let (stream, addr) = match listener.accept().await {
                      Ok(v) => v,
-@@ -104,7 +152,7 @@
+@@ -104,7 +179,7 @@
  
                  let shared = Arc::clone(&shared);
                  let remote_host = remote_host.clone();
@@ -1110,7 +1167,7 @@
                      let channel: russh::Channel<russh::client::Msg> = {
                          let handle = shared.lock().await;
                          match handle.channel_open_direct_tcpip(
-@@ -157,7 +205,9 @@
+@@ -157,51 +232,70 @@
  /// `ForwardSession` drops the sender, which also fires cancellation, so
  /// removing it from the registry tears the tunnel down cleanly.
  pub struct ForwardSession {
@@ -1121,7 +1178,18 @@
      // `Arc` so an internal watcher (the RDP/VNC auto-close task) can hold a
      // second handle able to fire cancellation, alongside the owner's
      // `cancel()`. A `watch::Sender` is single-producer and not `Clone`, so
-@@ -174,14 +224,26 @@
+     // the shared reference is the Arc.
+     pub(crate) cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
+-    pub(crate) _tasks: Vec<tokio::task::JoinHandle<()>>,
+-    /// For `-R` only: the server-side bind that must be released with
+-    /// `cancel_tcpip_forward` on stop. `None` for `-L` / `-D`.
+-    pub(crate) remote_bind: Option<(String, u16)>,
+-    /// For `-R` on a shared connection: this rule's entry in the
+-    /// connection's routing table, removed on cancel/drop so a later
+-    /// rule can reclaim the bind. `None` for `-L` / `-D`.
+-    pub(crate) remote_route: Option<(RemoteRouteMap, (String, u16))>,
++    pub(crate) listener: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
++    pub(crate) remote: Option<RemoteRegistration>,
  }
  
  impl ForwardSession {
@@ -1141,7 +1209,9 @@
 +    pub fn failure_reason(&self) -> Option<String> {
 +        if let Some(reason) = self.health().and_then(|h| h.terminal_error) { return Some(reason); }
 +        if self.is_cancelled() { return Some("Forward was cancelled".into()); }
-+        if self._tasks.iter().any(|task| task.is_finished()) { return Some("Forward listener task exited".into()); }
++        if self.listener.try_lock().is_ok_and(|task| task.as_ref().is_none_or(|t| t.is_finished())) {
++            return Some("Forward listener task exited".into());
++        }
 +        self.handle.is_closed().then(|| "SSH connection closed".into())
 +    }
 +
@@ -1155,14 +1225,36 @@
      }
  
      /// Stop the forward: signal cancellation to all tasks and, for `-R`,
-@@ -189,9 +251,17 @@
+     /// ask the server to release its listener. Idempotent.
      pub async fn cancel(&self) {
-         let _ = self.cancel_tx.send(true);
-         self.remove_remote_route();
+-        let _ = self.cancel_tx.send(true);
+-        self.remove_remote_route();
 -        if let Some((host, port)) = &self.remote_bind {
 -            let handle = self.handle.lock().await;
 -            let _ = handle.cancel_tcpip_forward(host.clone(), *port as u32).await;
-+        if let (ForwardHandle::Standalone(handle), Some((host, port))) = (&self.handle, &self.remote_bind) {
+-        }
+-    }
+-
+-    /// Unregister this rule's `-R` route from the shared connection's
+-    /// routing table (no-op for `-L` / `-D`). Runs before the server-side
+-    /// release so a channel racing the teardown is rejected, not routed
+-    /// into a drain that is going away.
+-    fn remove_remote_route(&self) {
+-        if let Some((routes, key)) = &self.remote_route {
+-            lock_routes(routes).remove(key);
++        self.cancel_tx.send_replace(true);
++        // Serialise concurrent stops. Keep the JoinHandle in the session
++        // across await so cancelling a Stop caller cannot detach the listener.
++        let mut listener = self.listener.lock().await;
++        if let Some(task) = listener.as_mut() {
++            let _ = task.await;
++            *listener = None;
++        }
++        if let (ForwardHandle::Standalone(handle), Some(remote)) = (&self.handle, &self.remote) {
++            if remote.released.load(std::sync::atomic::Ordering::Acquire) {
++                return;
++            }
++            let (host, port) = &remote.key;
 +            let result = tokio::time::timeout(
 +                FORWARD_OPERATION_TIMEOUT,
 +                handle.cancel_tcpip_forward(host.clone(), *port as u32),
@@ -1170,13 +1262,22 @@
 +            if !matches!(result, Ok(Ok(()))) {
 +                // The server bind may still exist. Retire the shared transport
 +                // rather than reuse an ambiguous remote-forward registration.
-+                if let Some(health) = &self.health { health.invalidate("Remote forward cancellation failed or timed out"); }
++                remote.health.invalidate("Remote forward cancellation failed or timed out");
 +                tracing::warn!(stage = "remote_cancel", ?result, "Remote listener release was not confirmed; shared connection will be retired");
 +            }
++            remote.release();
          }
      }
  
-@@ -251,19 +321,16 @@
+@@ -231,7 +325,6 @@
+         // even if `cancel()` was never awaited. The `-R` server-side release
+         // needs an await, so callers that care should `cancel().await` first.
+         let _ = self.cancel_tx.send(true);
+-        self.remove_remote_route();
+     }
+ }
+ 
+@@ -251,19 +344,16 @@
  /// the last clone and the last attached `ForwardSession` are dropped.
  #[derive(Clone)]
  pub struct ForwardConn {
@@ -1201,7 +1302,7 @@
      }
  
      /// Attach one rule to this connection: bind its local listener
-@@ -272,6 +339,8 @@
+@@ -272,6 +362,8 @@
      /// connection; cancelling it tears down only this rule's listener and
      /// tasks, never the connection or its sibling forwards.
      pub async fn attach(&self, rule: &PortForwardRule) -> Result<ForwardSession, SshError> {
@@ -1210,7 +1311,7 @@
          let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
          let cancel_tx = Arc::new(cancel_tx);
  
-@@ -281,18 +350,21 @@
+@@ -281,22 +373,24 @@
                      bind_forward_listener(&rule.listen_host, rule.listen_port).await?;
                  let task = spawn_local_forward_task(
                      listener,
@@ -1232,9 +1333,24 @@
 +                    traffic,
 +                    handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                      cancel_tx,
-                     _tasks: vec![task],
-                     remote_bind: None,
-@@ -318,21 +390,24 @@
+-                    _tasks: vec![task],
+-                    remote_bind: None,
+-                    remote_route: None,
++                    listener: tokio::sync::Mutex::new(Some(task)),
++                    remote: None,
+                 })
+             }
+             ForwardKind::Remote => {
+@@ -315,24 +409,33 @@
+                     }
+                     routes.insert(key.clone(), tx);
+                 }
++                let remote = RemoteRegistration {
++                    routes: Arc::clone(&self.remote_routes),
++                    key,
++                    health: Arc::clone(&self.health),
++                    released: false.into(),
++                };
                  // Ask the server to listen on `listen_host:listen_port` and
                  // tunnel inbound connections back to us. A denied request
                  // (e.g. `AllowTcpForwarding no`) fails the toggle.
@@ -1244,15 +1360,16 @@
 -                        .await
 -                };
 -                if let Err(e) = requested {
+-                    lock_routes(&self.remote_routes).remove(&key);
 +                let requested = tokio::time::timeout(
 +                    FORWARD_OPERATION_TIMEOUT,
 +                    self.handle.tcpip_forward(rule.listen_host.clone(), rule.listen_port as u32),
 +                ).await;
 +                if !matches!(requested, Ok(Ok(_))) {
-                     lock_routes(&self.remote_routes).remove(&key);
 +                    if requested.is_err() {
 +                        self.health.invalidate("Remote forward request timed out; server bind is uncertain");
 +                    }
++                    remote.release();
                      return Err(SshError::Channel(format!(
 -                        "remote forward request denied: {e}"
 +                        "remote forward request failed or timed out: {requested:?}"
@@ -1267,7 +1384,7 @@
                      loop {
                          tokio::select! {
                              _ = cancel.changed() => break,
-@@ -340,9 +415,10 @@
+@@ -340,9 +443,10 @@
                                  Some(channel) => {
                                      let th = target_host.clone();
                                      let child_cancel = cancel.clone();
@@ -1280,7 +1397,7 @@
                                          )
                                          .await;
                                      });
-@@ -357,7 +433,9 @@
+@@ -357,11 +461,12 @@
                      rule.listen_host, rule.listen_port, rule.target_host, rule.target_port
                  );
                  Ok(ForwardSession {
@@ -1289,9 +1406,15 @@
 +                    traffic,
 +                    handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                      cancel_tx,
-                     _tasks: vec![task],
-                     remote_bind: Some(key.clone()),
-@@ -369,16 +447,19 @@
+-                    _tasks: vec![task],
+-                    remote_bind: Some(key.clone()),
+-                    remote_route: Some((Arc::clone(&self.remote_routes), key)),
++                    listener: tokio::sync::Mutex::new(Some(task)),
++                    remote: Some(remote),
+                 })
+             }
+             ForwardKind::Dynamic => {
+@@ -369,20 +474,22 @@
                      bind_forward_listener(&rule.listen_host, rule.listen_port).await?;
                  let task = spawn_dynamic_forward_task(
                      listener,
@@ -1311,9 +1434,15 @@
 +                    traffic,
 +                    handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                      cancel_tx,
-                     _tasks: vec![task],
-                     remote_bind: None,
-@@ -423,13 +504,14 @@
+-                    _tasks: vec![task],
+-                    remote_bind: None,
+-                    remote_route: None,
++                    listener: tokio::sync::Mutex::new(Some(task)),
++                    remote: None,
+                 })
+             }
+         }
+@@ -423,13 +530,14 @@
  /// and bridges bytes until either side closes or cancellation fires.
  pub(crate) fn spawn_local_forward_task(
      listener: tokio::net::TcpListener,
@@ -1330,7 +1459,7 @@
          let mut cancel = cancel;
          loop {
              let (stream, addr) = tokio::select! {
-@@ -447,12 +529,13 @@
+@@ -447,12 +555,13 @@
              // Nagle only delays their small writes into the tunnel.
              let _ = stream.set_nodelay(true);
  
@@ -1347,7 +1476,7 @@
                  )
                  .await;
              });
-@@ -512,6 +595,7 @@
+@@ -512,6 +621,7 @@
      cancel: tokio::sync::watch::Receiver<bool>,
      cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
      policy: AutoClose,
@@ -1355,7 +1484,7 @@
  ) -> tokio::task::JoinHandle<()> {
      use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
  
-@@ -531,7 +615,7 @@
+@@ -531,7 +641,7 @@
          let cancel_tx = Arc::clone(&cancel_tx);
          let mut wake_rx = wake_rx;
          let mut cancel_watch = cancel.clone();
@@ -1364,7 +1493,7 @@
              loop {
                  if *cancel_watch.borrow() {
                      return; // already cancelled by the owner (Stop / drop)
-@@ -583,7 +667,7 @@
+@@ -583,7 +693,7 @@
          });
      }
  
@@ -1373,7 +1502,7 @@
          let mut cancel = cancel;
          loop {
              let (stream, addr) = tokio::select! {
-@@ -605,14 +689,15 @@
+@@ -605,14 +715,15 @@
              ever_used.store(true, Ordering::SeqCst);
              let _ = wake_tx.send(0);
  
@@ -1392,7 +1521,7 @@
                  )
                  .await;
                  active.fetch_sub(1, Ordering::SeqCst);
-@@ -626,43 +711,30 @@
+@@ -626,43 +737,30 @@
  /// Open a `direct-tcpip` channel to `target_host:target_port` and pump bytes
  /// between it and `stream`, stopping on EOF, error, or cancellation.
  pub(crate) async fn bridge_direct_tcpip(
@@ -1449,7 +1578,7 @@
      }
  }
  
-@@ -675,32 +747,27 @@
+@@ -675,32 +773,27 @@
      target_host: String,
      target_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -1493,7 +1622,7 @@
      }
  }
  
-@@ -709,11 +776,12 @@
+@@ -709,11 +802,12 @@
  /// target and gets its own `direct-tcpip` channel through the SSH session.
  pub(crate) fn spawn_dynamic_forward_task(
      listener: tokio::net::TcpListener,
@@ -1508,7 +1637,7 @@
          let mut cancel = cancel;
          loop {
              let (stream, addr) = tokio::select! {
-@@ -730,10 +798,11 @@
+@@ -730,10 +824,11 @@
              // Same rationale as the -L accepts: the dynamic forward
              // carries interactive client traffic.
              let _ = stream.set_nodelay(true);
@@ -1523,7 +1652,7 @@
              });
          }
          tracing::debug!("socks5 accept loop on {} stopped", listen_port);
-@@ -818,12 +887,16 @@
+@@ -818,12 +913,16 @@
  /// Handle one SOCKS5 client: negotiate the target, open a `direct-tcpip`
  /// channel to it, reply, then relay bytes until EOF / error / cancellation.
  pub(crate) async fn bridge_socks5(
@@ -1542,7 +1671,7 @@
          Ok(d) => d,
          Err(e) => {
              tracing::debug!("socks5 negotiate failed: {}", e);
-@@ -831,21 +904,12 @@
+@@ -831,21 +930,12 @@
          }
      };
  
@@ -1567,7 +1696,7 @@
              // 0x05 = connection refused / general failure.
              let _ = socks5_reply(&mut stream, 0x05).await;
              return;
-@@ -854,17 +918,68 @@
+@@ -854,17 +944,68 @@
      if socks5_reply(&mut stream, 0x00).await.is_err() {
          return;
      }
@@ -1647,7 +1776,7 @@
      }
  }
  
-@@ -915,3 +1030,8 @@
+@@ -915,3 +1056,8 @@
          assert_eq!(route_lookup::<u32>(&HashMap::new(), "127.0.0.1", 8080), None);
      }
  }
@@ -1656,8 +1785,52 @@
 +fn spawn_forward<T: Send + 'static>(future: impl std::future::Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
 +    tokio::spawn(future.instrument(tracing::info_span!("forward_task", task_id = %uuid::Uuid::new_v4())))
 +}
+--- a/src/engine/handler.rs
++++ b/src/engine/handler.rs
+@@ -1,3 +1,6 @@
++// Modified 2026-12-01 for TunnelWarden: adapt the pinned Oryxis host-key
++// callback to russh's distinct raw-key and host-certificate variants.
++// Source: crates/oryxis-ssh/src/engine/handler.rs at 16ad2af83b424780ff60b6420a6c20a3b30c7143.
+ use super::*;
+ 
+ pub(crate) struct ClientHandler {
+@@ -83,7 +86,12 @@
+         Ok(())
+     }
+ 
+-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
++    async fn check_server_key(&mut self, identity: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
++        let russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } = identity else {
++            // The known-hosts model pins raw keys; there is no host CA store.
++            tracing::warn!("SSH host certificates are not configured for this connection");
++            return Ok(false);
++        };
+         let key_type = key.algorithm().to_string();
+         let fingerprint = key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string();
+ 
+@@ -210,10 +218,10 @@
+             route_lookup(
+                 &lock_routes(routes),
+                 connected_address,
+-                connected_port as u16,
++                u16::try_from(connected_port).ok()?,
+             )
+         });
+-        match sink {
++        match sink.filter(|sink| !sink.is_closed()) {
+             Some(sink) => {
+                 // Confirm before the handoff: the drain task reads the
+                 // channel as soon as it arrives.
 --- a/src/engine/mod.rs
 +++ b/src/engine/mod.rs
+@@ -1,6 +1,6 @@
+ use std::sync::Arc;
+ 
+-use russh::keys::{PublicKey, HashAlg, PrivateKeyWithHashAlg};
++use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
+ use russh::{client, ChannelMsg};
+ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+ use tokio::net::TcpStream;
 @@ -20,6 +20,10 @@
  mod errors;
  mod exec;
@@ -1696,7 +1869,7 @@
          let task = spawn_autoclose_local_forward_task(
              listener,
              Arc::clone(&handle),
-@@ -356,13 +361,16 @@
+@@ -356,17 +361,19 @@
              cancel_rx,
              Arc::clone(&cancel_tx),
              policy,
@@ -1712,8 +1885,14 @@
 +            traffic,
 +            handle: ForwardHandle::Session(handle),
              cancel_tx,
-             _tasks: vec![task],
-             remote_bind: None,
+-            _tasks: vec![task],
+-            remote_bind: None,
+-            remote_route: None,
++            listener: tokio::sync::Mutex::new(Some(task)),
++            remote: None,
+         })
+     }
+ 
 --- a/src/engine/traffic.rs
 +++ b/src/engine/traffic.rs
 @@ -0,0 +1,138 @@

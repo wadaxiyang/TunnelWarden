@@ -93,9 +93,19 @@ impl server::Handler for Handler {
             return Ok(());
         }
         let after_eof = host == "after-eof";
+        let download = host == "download";
         reply.accept().await;
         self.tasks.spawn(async move {
             let mut stream = channel.into_stream();
+            if download {
+                for _ in 0..4096 {
+                    if stream.write_all(&[1; 1024]).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = stream.shutdown().await;
+                return;
+            }
             if after_eof {
                 let mut request = Vec::new();
                 stream.read_to_end(&mut request).await.unwrap();
@@ -343,6 +353,14 @@ async fn echo(port: u16) {
     })
     .await
     .unwrap();
+}
+
+async fn paused_download(port: u16) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(65536).unwrap();
+    let client = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client
 }
 
 #[tokio::test]
@@ -852,4 +870,256 @@ async fn stopping_remote_half_closed_stream_cancels_drain_and_records_reason() {
                 && e.fields.get("end_reason").map(String::as_str) == Some("cancelled"))
     );
     assert!(conn.is_alive());
+}
+
+#[tokio::test]
+async fn paused_download_keeps_sibling_and_probes_live_and_resumes_in_full() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    let host = Uuid::new_v4();
+    let download = rule(ForwardKind::Local, host, "download").await;
+    let sibling = rule(ForwardKind::Local, host, "echo").await;
+    let session = conn.attach(&download).await.unwrap();
+    let other = conn.attach(&sibling).await.unwrap();
+    elapse(20).await;
+    assert!(conn.health().last_response_ago_seconds.is_some());
+
+    let mut client = paused_download(download.listen_port).await;
+    elapse(95).await;
+    assert!(session.is_alive(), "{:?}", session.failure_reason());
+    assert!(other.is_alive());
+    let received = session.traffic_bytes().1;
+    assert!((1..4 * 1024 * 1024).contains(&received));
+    echo(sibling.listen_port).await;
+    assert!(
+        conn.health()
+            .last_response_ago_seconds
+            .is_some_and(|age| age < 20)
+    );
+    assert_eq!(conn.health().consecutive_failures, 0);
+    let mut reply = vec![0; 4 * 1024 * 1024];
+    tokio::time::timeout(Duration::from_secs(20), client.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.iter().all(|byte| *byte == 1));
+    echo(sibling.listen_port).await;
+    elapse(25).await;
+    assert!(
+        conn.health()
+            .last_response_ago_seconds
+            .is_some_and(|age| age < 20)
+    );
+
+    fixture.block(0, true);
+    elapse(90).await;
+    assert!(
+        !conn.is_alive(),
+        "local backpressure must not mask a later outage"
+    );
+}
+
+#[tokio::test]
+async fn silent_outage_reconnects_while_local_client_never_reads() {
+    let fixture = Fixture::start().await;
+    let dialer = fixture.dialer();
+    let host = Uuid::new_v4();
+    let download = rule(ForwardKind::Local, host, "download").await;
+    let sibling = rule(ForwardKind::Local, host, "echo").await;
+    let runtime = TunnelRuntimeManager::new(
+        dialer.clone(),
+        vec![download.clone(), sibling.clone()],
+        true,
+    );
+    for rule in [&download, &sibling] {
+        runtime.start(rule.id).await.unwrap();
+        wait_status(&runtime, rule.id, TunnelStatus::Running).await;
+    }
+    let client = paused_download(download.listen_port).await;
+    elapse(35).await;
+    let before = wait_status(&runtime, download.id, TunnelStatus::Running).await;
+    let received: u64 = before
+        .diagnostics
+        .as_ref()
+        .unwrap()
+        .received_bytes
+        .parse()
+        .unwrap();
+    assert!((1..4 * 1024 * 1024).contains(&received));
+    fixture.block(0, true);
+    elapse(80).await;
+    let state = runtime.snapshot();
+    let fault = state
+        .tunnels
+        .iter()
+        .find(|r| r.id == download.id)
+        .unwrap()
+        .last_fault
+        .as_ref()
+        .expect("silent outage must be detected with the reader still paused");
+    assert!(fault.reason.contains("timed out"));
+    assert_eq!(fault.diagnostics.as_ref().unwrap().consecutive_failures, 3);
+    elapse(35).await;
+    let recovered = wait_status(&runtime, download.id, TunnelStatus::Running).await;
+    let other = wait_status(&runtime, sibling.id, TunnelStatus::Running).await;
+    let id = recovered.diagnostics.unwrap().connection_id;
+    assert_ne!(id, before.diagnostics.unwrap().connection_id);
+    assert_eq!(id, other.diagnostics.unwrap().connection_id);
+    assert_eq!(dialer.attempts.load(Ordering::Relaxed), 2);
+    echo(sibling.listen_port).await;
+    drop(client);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_releases_local_and_dynamic_listeners_before_returning() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    for kind in [ForwardKind::Local, ForwardKind::Dynamic] {
+        let rule = rule(kind, Uuid::new_v4(), "echo").await;
+        let session = conn.attach(&rule).await.unwrap();
+        tokio::join!(session.cancel(), session.cancel());
+        std::net::TcpListener::bind(("127.0.0.1", rule.listen_port)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_old_remote_session_cannot_unregister_its_replacement() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut remote = rule(ForwardKind::Remote, Uuid::new_v4(), "127.0.0.1").await;
+    remote.target_port = target.local_addr().unwrap().port();
+    let old = conn.attach(&remote).await.unwrap();
+    tokio::join!(old.cancel(), old.cancel());
+    let replacement = conn.attach(&remote).await.unwrap();
+    old.cancel().await;
+    drop(old);
+    assert!(replacement.is_alive());
+    let mut incoming = fixture.remote_channel(remote.listen_port).await;
+    incoming.write_all(b"ok").await.unwrap();
+    let mut bytes = [0; 2];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        target
+            .accept()
+            .await
+            .unwrap()
+            .0
+            .read_exact(&mut bytes)
+            .await
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(&bytes, b"ok");
+    replacement.cancel().await;
+}
+
+#[tokio::test]
+async fn unattended_connections_require_the_pinned_host_key() {
+    let fixture = Fixture::start().await;
+    let mut host = Connection::new("fixture", "127.0.0.1");
+    host.port = fixture.port;
+    host.username = Some("fixture".into());
+    host.auth_method = AuthMethod::Password;
+    let expected = russh::keys::PrivateKey::from_openssh(HOST_KEY)
+        .unwrap()
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    for pin in [
+        None,
+        Some("a previous fingerprint".to_string()),
+        Some(expected.clone()),
+    ] {
+        let trusted = pin.as_ref() == Some(&expected);
+        let result = SshEngine::new()
+            .with_strict_host_key(true)
+            .with_host_key_check(Arc::new(move |_, _, _, fingerprint| match &pin {
+                Some(known) if known == fingerprint => HostKeyStatus::Known,
+                Some(known) => HostKeyStatus::Changed {
+                    old_fingerprint: known.clone(),
+                },
+                None => HostKeyStatus::Unknown,
+            }))
+            .connect_forward_conn(&host, Some("fixture"), None, None)
+            .await;
+        assert_eq!(result.is_ok(), trusted);
+    }
+}
+
+#[tokio::test]
+async fn local_bind_conflict_keeps_its_backoff_until_a_forward_runs() {
+    let f = Fixture::start().await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut r = rule(ForwardKind::Local, Uuid::new_v4(), "echo").await;
+    r.listen_port = occupied.local_addr().unwrap().port();
+    r.auto_start = true;
+    let d = f.dialer();
+    let runtime = TunnelRuntimeManager::new(d.clone(), vec![r.clone()], true);
+    runtime.auto_start().await.unwrap();
+    wait_status(&runtime, r.id, TunnelStatus::Retrying).await;
+    elapse(125).await;
+    let n = d.attempts.load(Ordering::Relaxed);
+    drop(occupied);
+    elapse(135).await;
+    wait_status(&runtime, r.id, TunnelStatus::Running).await;
+    echo(r.listen_port).await;
+    runtime.shutdown().await.unwrap();
+    assert!(
+        (2..=4).contains(&n),
+        "backoff 15 + 30 + 60 + 120 permits at most four dials, observed {n}"
+    );
+}
+
+#[tokio::test]
+async fn restart_while_cancelled_dial_settles_opens_a_fresh_connection() {
+    struct GatedDialer {
+        port: u16,
+        count: AtomicU64,
+        finish: Arc<tokio::sync::Notify>,
+    }
+    impl ForwardDialer for GatedDialer {
+        fn connect(&self, _: Uuid, _: bool) -> DialFuture {
+            let first = self.count.fetch_add(1, Ordering::Relaxed) == 0;
+            let gate = self.finish.clone();
+            let port = self.port;
+            Box::pin(async move {
+                if first {
+                    gate.notified().await;
+                    Err("Connection cancelled".to_owned())
+                } else {
+                    connect(port).await
+                }
+            })
+        }
+    }
+    let f = Fixture::start().await;
+    let d = Arc::new(GatedDialer {
+        port: f.port,
+        count: AtomicU64::new(0),
+        finish: Default::default(),
+    });
+    let r = rule(ForwardKind::Local, Uuid::new_v4(), "echo").await;
+    let runtime = TunnelRuntimeManager::new(d.clone(), vec![r.clone()], true);
+    runtime.start(r.id).await.unwrap();
+    wait_status(&runtime, r.id, TunnelStatus::Connecting).await;
+    runtime.stop(r.id).await.unwrap();
+    runtime.start(r.id).await.unwrap();
+    d.finish.notify_one();
+    let mut changes = runtime.subscribe();
+    let final_state = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let state = changes.borrow_and_update().tunnels[0].clone();
+            if matches!(state.status, TunnelStatus::Running | TunnelStatus::Error) {
+                break state;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(d.count.load(Ordering::Relaxed), 2);
+    runtime.shutdown().await.unwrap();
+    assert_eq!(final_state.status, TunnelStatus::Running);
 }
