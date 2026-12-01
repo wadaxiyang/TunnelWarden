@@ -407,6 +407,18 @@ mod tests {
     }
 
     #[test]
+    fn remote_forward_routes_belong_only_to_the_final_handler() {
+        let mut target = SshEngine::new();
+        let routes: RemoteRouteMap = Arc::default();
+        target.remote_routes = Some(routes.clone());
+        let bastion = oryxis_core::models::connection::Connection::new("hop", "hop.example");
+        let hop = target.for_hop(&bastion, None);
+        assert!(hop.make_handler("hop.example", 22).remote_routes.is_none());
+        let handler = target.make_handler("target.example", 22);
+        assert!(Arc::ptr_eq(handler.remote_routes.as_ref().unwrap(), &routes));
+    }
+
+    #[test]
     fn a_hop_is_not_shown_the_targets_pinned_agent_key() {
         let engine = SshEngine::new().with_pinned_agent_key(Some(
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMX+sbLJm62mwGwiulf8TSu53yefXoMkpggOsXGbn0yj x",

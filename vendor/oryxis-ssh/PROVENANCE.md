@@ -101,3 +101,9 @@ The crate now uses russh 0.65.4, including its client channel validation and
 host-key negotiation fixes. The host-key callback continues to verify the
 pinned raw key and declines host certificates. The matching vault dependency
 adaptation is documented in `THIRD_PARTY_NOTICES.md`.
+
+## 2026-12-01: isolate jump-host forwarding permissions
+
+`engine/builder.rs::for_hop` clears the final peer's remote listener map on
+the cloned hop engine. The final handler keeps that map. A unit test checks
+both handlers directly.

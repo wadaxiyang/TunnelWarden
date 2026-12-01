@@ -705,7 +705,7 @@
 +<https://www.gnu.org/licenses/>.
 --- a/PROVENANCE.md
 +++ b/PROVENANCE.md
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,109 @@
 +# Pinned Oryxis SSH with forwarding diagnostics
 +
 +Source: https://github.com/wilsonglasser/oryxis
@@ -809,6 +809,24 @@
 +host-key negotiation fixes. The host-key callback continues to verify the
 +pinned raw key and declines host certificates. The matching vault dependency
 +adaptation is documented in `THIRD_PARTY_NOTICES.md`.
++
++## 2026-12-01: isolate jump-host forwarding permissions
++
++`engine/builder.rs::for_hop` clears the final peer's remote listener map on
++the cloned hop engine. The final handler keeps that map. A unit test checks
++both handlers directly.
+--- a/src/engine/builder.rs
++++ b/src/engine/builder.rs
+@@ -357,6 +357,9 @@
+             )
+             .with_rekey_limit_mb(hop.rekey_limit_mb);
+         engine.pinned_agent_key = None;
++        // TunnelWarden, 2026-12-01: only the final SSH peer owns the
++        // standalone remote listeners. A jump peer only carries the next hop.
++        engine.remote_routes = None;
+         engine
+     }
+ 
 --- a/src/engine/connect.rs
 +++ b/src/engine/connect.rs
 @@ -1,3 +1,7 @@
@@ -1851,6 +1869,25 @@
  pub use monitor_conn::MonitorConn;
  pub use net_quality::{NetQuality, NetQualitySnapshot};
  pub use proxy_consent::trusted_only_proxy_command_ask;
+@@ -401,6 +407,18 @@
+     }
+ 
+     #[test]
++    fn remote_forward_routes_belong_only_to_the_final_handler() {
++        let mut target = SshEngine::new();
++        let routes: RemoteRouteMap = Arc::default();
++        target.remote_routes = Some(routes.clone());
++        let bastion = oryxis_core::models::connection::Connection::new("hop", "hop.example");
++        let hop = target.for_hop(&bastion, None);
++        assert!(hop.make_handler("hop.example", 22).remote_routes.is_none());
++        let handler = target.make_handler("target.example", 22);
++        assert!(Arc::ptr_eq(handler.remote_routes.as_ref().unwrap(), &routes));
++    }
++
++    #[test]
+     fn a_hop_is_not_shown_the_targets_pinned_agent_key() {
+         let engine = SshEngine::new().with_pinned_agent_key(Some(
+             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMX+sbLJm62mwGwiulf8TSu53yefXoMkpggOsXGbn0yj x",
 --- a/src/engine/session.rs
 +++ b/src/engine/session.rs
 @@ -1,3 +1,7 @@

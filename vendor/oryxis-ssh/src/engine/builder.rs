@@ -357,6 +357,9 @@ impl SshEngine {
             )
             .with_rekey_limit_mb(hop.rekey_limit_mb);
         engine.pinned_agent_key = None;
+        // TunnelWarden, 2026-12-01: only the final SSH peer owns the
+        // standalone remote listeners. A jump peer only carries the next hop.
+        engine.remote_routes = None;
         engine
     }
 
