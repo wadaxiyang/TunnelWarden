@@ -61,3 +61,19 @@ against an in-process SSH server and a controllable loopback blackhole proxy.
 The test-only server setup/key come from the same pinned Oryxis test harness.
 The reviewed diff is still `upstream/oryxis-ssh-traffic.patch` for compatibility
 with the existing provenance verifier; it now includes the changes above.
+
+## 2026-12-01: v0.2.6 half-close and stream diagnostics
+
+`engine/forwarding.rs` now uses the steady-state pump from the pinned
+`crates/oryxis-ssh/src/x11/bridge.rs::pump` for standalone local, remote and
+SOCKS forwards. Its whole-stream `copy_bidirectional` keeps draining the
+opposite direction after EOF instead of dropping a pending response. The
+original cancellation watch remains; no idle timeout or SSH/retry changes
+are introduced. Per-stream start/end/error logs record destination, lifetime,
+termination reason and byte counts, never protocol payloads.
+
+`engine/traffic.rs` delegates AsyncRead so its write counters can wrap whole
+streams. Unsuccessful counts now include relay errors/cancellation as well
+as setup failures. Real SSH regressions cover half-close in all three modes,
+remote large uploads with streaming replies and concurrent requests, and
+unchanged passive byte accounting. The pinned SHA is unchanged.

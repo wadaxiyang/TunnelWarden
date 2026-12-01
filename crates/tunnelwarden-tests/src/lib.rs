@@ -92,9 +92,18 @@ impl server::Handler for Handler {
             reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         }
+        let after_eof = host == "after-eof";
         reply.accept().await;
         self.tasks.spawn(async move {
             let mut stream = channel.into_stream();
+            if after_eof {
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stream.write_all(&request).await.unwrap();
+                stream.shutdown().await.unwrap();
+                return;
+            }
             let mut bytes = [0; 1024];
             while let Ok(n) = stream.read(&mut bytes).await {
                 if n == 0 || stream.write_all(&bytes[..n]).await.is_err() {
@@ -135,6 +144,7 @@ impl server::Handler for Handler {
 
 struct Fixture {
     port: u16,
+    handles: Arc<Mutex<Vec<server::Handle>>>,
     gates: Arc<Mutex<Vec<watch::Sender<bool>>>>,
     binds: Arc<Mutex<HashSet<u32>>>,
     tasks: Vec<JoinHandle<()>>,
@@ -160,6 +170,8 @@ impl Fixture {
             ..Default::default()
         });
         let binds = Arc::new(Mutex::new(HashSet::new()));
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let server_handles = handles.clone();
         let server_binds = binds.clone();
         let server_task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
@@ -167,10 +179,13 @@ impl Fixture {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let Ok((socket, _)) = accepted else { break; };
-                        let config = config.clone(); let binds = server_binds.clone();
+                        let config = config.clone(); let binds = server_binds.clone(); let handles = server_handles.clone();
                         clients.spawn(async move {
                             let handler = Handler { pending: vec![], binds, owned: vec![], tasks: JoinSet::new() };
-                            if let Ok(running) = server::run_stream(config, socket, handler).await { let _ = running.await; }
+                            if let Ok(running) = server::run_stream(config, socket, handler).await {
+                                handles.lock().unwrap().push(running.handle());
+                                let _ = running.await;
+                            }
                         });
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {}
@@ -201,6 +216,7 @@ impl Fixture {
         });
         Self {
             port,
+            handles,
             gates,
             binds,
             tasks: vec![server_task, proxy_task],
@@ -208,6 +224,17 @@ impl Fixture {
     }
     fn block(&self, index: usize, blocked: bool) {
         self.gates.lock().unwrap()[index].send(blocked).unwrap();
+    }
+    async fn remote_channel(&self, port: u16) -> russh::ChannelStream<Msg> {
+        let handle = self.handles.lock().unwrap().last().unwrap().clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.channel_open_forwarded_tcpip("127.0.0.1", port as u32, "127.0.0.1", 12345),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_stream()
     }
     fn dialer(&self) -> Arc<Dialer> {
         Arc::new(Dialer {
@@ -582,4 +609,215 @@ async fn unconfirmed_remote_bind_or_cancel_is_bounded_and_retires_ambiguous_conn
         assert!(!conn.is_alive());
         assert!(conn.health().terminal_error.is_some());
     }
+}
+
+// Regression for an inbound remote-forward request that half-closes its
+// write side before the local service has produced the response.
+#[tokio::test]
+async fn remote_half_close_drains_delayed_response_instead_of_truncating_it() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut remote = rule(ForwardKind::Remote, Uuid::new_v4(), "127.0.0.1").await;
+    remote.target_port = target.local_addr().unwrap().port();
+    let session = conn
+        .attach(&remote)
+        .instrument(tracing::info_span!("fixture_forward", tunnel_id = %remote.id))
+        .await
+        .unwrap();
+    let response = vec![0x6b; 256 * 1024];
+    let expected = response.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = target.accept().await.unwrap();
+        let mut request = Vec::new();
+        stream.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"request before EOF");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let result = stream.write_all(&response).await;
+        let _ = stream.shutdown().await;
+        result
+    });
+    let mut client = fixture.remote_channel(remote.listen_port).await;
+    client.write_all(b"request before EOF").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response.len(),
+        expected.len(),
+        "half-close dropped the delayed response"
+    );
+    assert_eq!(response, expected);
+    server.await.unwrap().unwrap();
+    assert!(conn.is_alive());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let events = logs().get(None);
+    let end = events
+        .iter()
+        .find(|e| e.tunnel_id == Some(remote.id) && e.message == "Forward stream ended")
+        .expect("missing relay completion evidence");
+    assert_eq!(
+        end.fields.get("end_reason").map(String::as_str),
+        Some("both_eof")
+    );
+    assert_eq!(
+        end.fields.get("sent_bytes").map(String::as_str),
+        Some("262144")
+    );
+    assert_eq!(
+        end.fields.get("target_host").map(String::as_str),
+        Some("127.0.0.1")
+    );
+    assert!(end.fields.contains_key("task_id"));
+    session.cancel().await;
+}
+
+#[tokio::test]
+async fn local_and_socks_half_close_preserve_reply_and_byte_counters() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    for kind in [ForwardKind::Local, ForwardKind::Dynamic] {
+        let rule = rule(kind, Uuid::new_v4(), "after-eof").await;
+        let session = conn.attach(&rule).await.unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", rule.listen_port))
+            .await
+            .unwrap();
+        if kind == ForwardKind::Dynamic {
+            stream.write_all(&[5, 1, 0]).await.unwrap();
+            let mut greeting = [0; 2];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 0]);
+            let mut request = vec![5, 1, 0, 3, 9];
+            request.extend_from_slice(b"after-eof");
+            request.extend_from_slice(&[0, 80]);
+            stream.write_all(&request).await.unwrap();
+            let mut reply = [0; 10];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], 0);
+        }
+        stream.write_all(b"delayed echo after EOF").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, b"delayed echo after EOF");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(session.traffic_bytes(), (22, 22));
+        assert_eq!(session.activity().requests_failed_or_cancelled, 0);
+        session.cancel().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_large_upload_and_streaming_reply_allow_concurrent_requests() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut remote = rule(ForwardKind::Remote, Uuid::new_v4(), "127.0.0.1").await;
+    remote.target_port = target.local_addr().unwrap().port();
+    let session = conn.attach(&remote).await.unwrap();
+    let target_task = tokio::spawn(async move {
+        let mut requests = JoinSet::new();
+        for _ in 0..5 {
+            let (mut stream, _) = target.accept().await.unwrap();
+            requests.spawn(async move {
+                let size = stream.read_u32().await.unwrap() as usize;
+                let mut remaining = size;
+                let mut buf = [0u8; 16384];
+                while remaining > 0 {
+                    let count = remaining.min(buf.len());
+                    stream.read_exact(&mut buf[..count]).await.unwrap();
+                    assert!(buf[..count].iter().all(|b| *b == 0x61));
+                    remaining -= count;
+                }
+                // Delayed streaming response, with the write half closing
+                // before the peer finishes its read side (HTTP/SSE-like).
+                for _ in 0..10 {
+                    stream.write_all(b"data: fixture\n\n").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                stream.shutdown().await.unwrap();
+                let mut tail = Vec::new();
+                stream.read_to_end(&mut tail).await.unwrap();
+                assert!(tail.is_empty());
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+        }
+    });
+    let mut requests = JoinSet::new();
+    for index in 0..5 {
+        let mut channel = fixture.remote_channel(remote.listen_port).await;
+        requests.spawn(async move {
+            let size = if index < 2 { 16 * 1024 * 1024 } else { 64 };
+            channel.write_u32(size as u32).await.unwrap();
+            let payload = vec![0x61; size];
+            channel.write_all(&payload).await.unwrap();
+            let mut reply = Vec::new();
+            channel.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"data: fixture\n\n".repeat(10));
+            channel.shutdown().await.unwrap();
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+        }
+        target_task.await.unwrap();
+    })
+    .await
+    .expect("concurrent upload/streaming requests stalled");
+    assert!(conn.is_alive());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(session.activity().active_streams, 0);
+    assert_eq!(session.activity().requests_failed_or_cancelled, 0);
+    session.cancel().await;
+}
+
+#[tokio::test]
+async fn stopping_remote_half_closed_stream_cancels_drain_and_records_reason() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut remote = rule(ForwardKind::Remote, Uuid::new_v4(), "127.0.0.1").await;
+    remote.target_port = target.local_addr().unwrap().port();
+    let session = conn
+        .attach(&remote)
+        .instrument(tracing::info_span!("fixture_forward", tunnel_id = %remote.id))
+        .await
+        .unwrap();
+    let mut client = fixture.remote_channel(remote.listen_port).await;
+    let (mut local, _) = target.accept().await.unwrap();
+    client.write_all(b"wait for response").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut request = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), local.read_to_end(&mut request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request, b"wait for response");
+    assert_eq!(session.activity().active_streams, 1);
+    session.cancel().await;
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(session.activity().active_streams, 0);
+    assert_eq!(session.activity().requests_failed_or_cancelled, 1);
+    assert!(
+        logs()
+            .get(None)
+            .iter()
+            .any(|e| e.tunnel_id == Some(remote.id)
+                && e.fields.get("end_reason").map(String::as_str) == Some("cancelled"))
+    );
+    assert!(conn.is_alive());
 }

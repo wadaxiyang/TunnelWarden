@@ -378,5 +378,12 @@
   "SSH transport failed": "SSH 传输连接失败",
   "SSH transport established; authenticating": "SSH 传输连接已建立，正在认证",
   "SSH authenticated": "SSH 认证成功",
-  "SSH authentication failed": "SSH 认证失败"
+  "SSH authentication failed": "SSH 认证失败",
+  "Forward stream established": "转发数据流已建立",
+  "Forward stream ended": "转发数据流已结束",
+  "Forward stream failed": "转发数据流传输失败",
+  "end_reason": "结束原因",
+  "error_kind": "错误类型",
+  "sent_bytes": "发送字节数",
+  "received_bytes": "接收字节数"
 }

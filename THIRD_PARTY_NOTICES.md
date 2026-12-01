@@ -22,6 +22,14 @@ adaptation. See its PROVENANCE.md, LICENSE and the checked source diff in
 
 ### Application source provenance
 
+2026-12-01: the standalone local/remote/SOCKS relay pump in
+`vendor/oryxis-ssh/src/engine/forwarding.rs` adapts the steady-state pump and
+half-close comments from `crates/oryxis-ssh/src/x11/bridge.rs::pump` at
+`16ad2af83b424780ff60b6420a6c20a3b30c7143`. It reuses
+`tokio::io::copy_bidirectional` and the existing cancellation watch, keeping
+the opposite direction alive after EOF. TunnelWarden adds passive per-stream
+byte counts and lifecycle logs; no X11 protocol code is copied.
+
 2026-11-30: `vendor/oryxis-ssh/src/engine/forward_health.rs` adapts the probe
 loop from `crates/oryxis-ssh/src/engine/net_quality.rs` and lifetime ownership
 from `engine/transport.rs`; setup deadlines follow `engine/session.rs`.

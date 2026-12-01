@@ -2,6 +2,8 @@
 // Passive accounting around the pinned Oryxis writers. No buffering, transport,
 // task, cancellation or retry decisions live here.
 // Modified 2026-11-30: passive setup/active request counters for diagnostics.
+// Modified 2026-12-01: delegate reads for full-duplex upstream pumps and count
+// relay failures/cancellation as well as unsuccessful setup.
 use std::{
     io,
     pin::Pin,
@@ -11,7 +13,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[derive(Clone)]
 pub(crate) struct ForwardTraffic {
@@ -47,12 +49,16 @@ pub struct ForwardActivity {
 pub(crate) struct RequestActivity {
     activity: Arc<Activity>,
     connected: bool,
+    completed: bool,
 }
 impl RequestActivity {
     pub fn connected(&mut self) {
         self.activity.pending.fetch_sub(1, Ordering::Relaxed);
         self.activity.active.fetch_add(1, Ordering::Relaxed);
         self.connected = true;
+    }
+    pub fn completed(&mut self) {
+        self.completed = true;
     }
 }
 impl Drop for RequestActivity {
@@ -61,6 +67,8 @@ impl Drop for RequestActivity {
             self.activity.active.fetch_sub(1, Ordering::Relaxed);
         } else {
             self.activity.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+        if !self.completed {
             self.activity.unsuccessful.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -80,6 +88,7 @@ impl ForwardTraffic {
         RequestActivity {
             activity: self.activity.clone(),
             connected: false,
+            completed: false,
         }
     }
     pub fn bytes(&self) -> (u64, u64) {
@@ -115,5 +124,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWriter<W> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<W: AsyncRead + Unpin> AsyncRead for CountedWriter<W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }

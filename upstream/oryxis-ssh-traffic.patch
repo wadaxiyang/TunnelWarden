@@ -705,7 +705,7 @@
 +<https://www.gnu.org/licenses/>.
 --- a/PROVENANCE.md
 +++ b/PROVENANCE.md
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,79 @@
 +# Pinned Oryxis SSH with forwarding diagnostics
 +
 +Source: https://github.com/wilsonglasser/oryxis
@@ -769,6 +769,22 @@
 +The test-only server setup/key come from the same pinned Oryxis test harness.
 +The reviewed diff is still `upstream/oryxis-ssh-traffic.patch` for compatibility
 +with the existing provenance verifier; it now includes the changes above.
++
++## 2026-12-01: v0.2.6 half-close and stream diagnostics
++
++`engine/forwarding.rs` now uses the steady-state pump from the pinned
++`crates/oryxis-ssh/src/x11/bridge.rs::pump` for standalone local, remote and
++SOCKS forwards. Its whole-stream `copy_bidirectional` keeps draining the
++opposite direction after EOF instead of dropping a pending response. The
++original cancellation watch remains; no idle timeout or SSH/retry changes
++are introduced. Per-stream start/end/error logs record destination, lifetime,
++termination reason and byte counts, never protocol payloads.
++
++`engine/traffic.rs` delegates AsyncRead so its write counters can wrap whole
++streams. Unsuccessful counts now include relay errors/cancellation as well
++as setup failures. Real SSH regressions cover half-close in all three modes,
++remote large uploads with streaming replies and concurrent requests, and
++unchanged passive byte accounting. The pinned SHA is unchanged.
 --- a/src/engine/connect.rs
 +++ b/src/engine/connect.rs
 @@ -1,3 +1,6 @@
@@ -1008,13 +1024,15 @@
 +}
 --- a/src/engine/forwarding.rs
 +++ b/src/engine/forwarding.rs
-@@ -1,4 +1,15 @@
+@@ -1,4 +1,17 @@
 +// Copyright (C) 2026 Wilson Glasser and Oryxis contributors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +// Modified 2026-09-30 for TunnelWarden: passive per-rule payload counters only.
 +// Modified 2026-11-30: reuse SSH probes for standalone health, detect listener
 +// exit, bound setup/cancel waits, and propagate diagnostic spans. Preserve
 +// upstream routes, bridge byte flow, cancel watches and shared connections.
++// Modified 2026-12-01: reuse x11/bridge.rs full-duplex EOF handling;
++// record stream lifecycle without payload inspection.
 +// Source: crates/oryxis-ssh/src/engine/forwarding.rs at
 +// Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143.
 +use super::traffic::{ForwardTraffic, CountedWriter};
@@ -1024,7 +1042,7 @@
  
  // ---------------------------------------------------------------------------
  // SSH Handle (opaque wrapper for step-by-step connection)
-@@ -88,7 +99,7 @@
+@@ -88,7 +101,7 @@
          let remote_port = fwd.remote_port;
          let local_port = fwd.local_port;
  
@@ -1033,7 +1051,7 @@
              loop {
                  let (stream, addr) = match listener.accept().await {
                      Ok(v) => v,
-@@ -104,7 +115,7 @@
+@@ -104,7 +117,7 @@
  
                  let shared = Arc::clone(&shared);
                  let remote_host = remote_host.clone();
@@ -1042,7 +1060,7 @@
                      let channel: russh::Channel<russh::client::Msg> = {
                          let handle = shared.lock().await;
                          match handle.channel_open_direct_tcpip(
-@@ -157,6 +168,8 @@
+@@ -157,6 +170,8 @@
  /// `ForwardSession` drops the sender, which also fires cancellation, so
  /// removing it from the registry tears the tunnel down cleanly.
  pub struct ForwardSession {
@@ -1051,7 +1069,7 @@
      pub(crate) handle: SharedHandle,
      // `Arc` so an internal watcher (the RDP/VNC auto-close task) can hold a
      // second handle able to fire cancellation, alongside the owner's
-@@ -174,14 +187,30 @@
+@@ -174,14 +189,30 @@
  }
  
  impl ForwardSession {
@@ -1089,7 +1107,7 @@
      }
  
      /// Stop the forward: signal cancellation to all tasks and, for `-R`,
-@@ -190,8 +219,16 @@
+@@ -190,8 +221,16 @@
          let _ = self.cancel_tx.send(true);
          self.remove_remote_route();
          if let Some((host, port)) = &self.remote_bind {
@@ -1108,7 +1126,7 @@
          }
      }
  
-@@ -251,15 +288,18 @@
+@@ -251,15 +290,18 @@
  /// the last clone and the last attached `ForwardSession` are dropped.
  #[derive(Clone)]
  pub struct ForwardConn {
@@ -1130,7 +1148,7 @@
          match self.handle.try_lock() {
              Ok(h) => !h.is_closed(),
              Err(_) => true,
-@@ -272,6 +312,8 @@
+@@ -272,6 +314,8 @@
      /// connection; cancelling it tears down only this rule's listener and
      /// tasks, never the connection or its sibling forwards.
      pub async fn attach(&self, rule: &PortForwardRule) -> Result<ForwardSession, SshError> {
@@ -1139,7 +1157,7 @@
          let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
          let cancel_tx = Arc::new(cancel_tx);
  
-@@ -286,12 +328,15 @@
+@@ -286,12 +330,15 @@
                      rule.target_port,
                      rule.listen_port,
                      cancel_rx,
@@ -1155,7 +1173,7 @@
                      handle: Arc::clone(&self.handle),
                      cancel_tx,
                      _tasks: vec![task],
-@@ -319,20 +364,25 @@
+@@ -319,20 +366,25 @@
                  // tunnel inbound connections back to us. A denied request
                  // (e.g. `AllowTcpForwarding no`) fails the toggle.
                  let requested = {
@@ -1187,7 +1205,7 @@
                      loop {
                          tokio::select! {
                              _ = cancel.changed() => break,
-@@ -340,9 +390,10 @@
+@@ -340,9 +392,10 @@
                                  Some(channel) => {
                                      let th = target_host.clone();
                                      let child_cancel = cancel.clone();
@@ -1200,7 +1218,7 @@
                                          )
                                          .await;
                                      });
-@@ -357,6 +408,8 @@
+@@ -357,6 +410,8 @@
                      rule.listen_host, rule.listen_port, rule.target_host, rule.target_port
                  );
                  Ok(ForwardSession {
@@ -1209,7 +1227,7 @@
                      handle: Arc::clone(&self.handle),
                      cancel_tx,
                      _tasks: vec![task],
-@@ -372,12 +425,15 @@
+@@ -372,12 +427,15 @@
                      Arc::clone(&self.handle),
                      rule.listen_port,
                      cancel_rx,
@@ -1225,7 +1243,7 @@
                      handle: Arc::clone(&self.handle),
                      cancel_tx,
                      _tasks: vec![task],
-@@ -428,8 +484,9 @@
+@@ -428,8 +486,9 @@
      target_port: u16,
      listen_port: u16,
      cancel: tokio::sync::watch::Receiver<bool>,
@@ -1236,7 +1254,7 @@
          let mut cancel = cancel;
          loop {
              let (stream, addr) = tokio::select! {
-@@ -450,9 +507,10 @@
+@@ -450,9 +509,10 @@
              let shared = Arc::clone(&handle);
              let target_host = target_host.clone();
              let child_cancel = cancel.clone();
@@ -1249,7 +1267,7 @@
                  )
                  .await;
              });
-@@ -512,6 +570,7 @@
+@@ -512,6 +572,7 @@
      cancel: tokio::sync::watch::Receiver<bool>,
      cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
      policy: AutoClose,
@@ -1257,7 +1275,7 @@
  ) -> tokio::task::JoinHandle<()> {
      use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
  
-@@ -531,7 +590,7 @@
+@@ -531,7 +592,7 @@
          let cancel_tx = Arc::clone(&cancel_tx);
          let mut wake_rx = wake_rx;
          let mut cancel_watch = cancel.clone();
@@ -1266,7 +1284,7 @@
              loop {
                  if *cancel_watch.borrow() {
                      return; // already cancelled by the owner (Stop / drop)
-@@ -583,7 +642,7 @@
+@@ -583,7 +644,7 @@
          });
      }
  
@@ -1275,7 +1293,7 @@
          let mut cancel = cancel;
          loop {
              let (stream, addr) = tokio::select! {
-@@ -608,11 +667,12 @@
+@@ -608,11 +669,12 @@
              let shared = Arc::clone(&handle);
              let target_host = target_host.clone();
              let child_cancel = cancel.clone();
@@ -1290,7 +1308,7 @@
                  )
                  .await;
                  active.fetch_sub(1, Ordering::SeqCst);
-@@ -632,37 +692,42 @@
+@@ -632,37 +694,33 @@
      target_port: u16,
      src_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -1321,29 +1339,28 @@
              }
 -        }
      };
-+    activity.connected();
- 
-     let channel_stream = channel.into_stream();
+-
+-    let channel_stream = channel.into_stream();
 -    let (mut ch_reader, mut ch_writer) = tokio::io::split(channel_stream);
 -    let (mut tcp_reader, mut tcp_writer) = tokio::io::split(stream);
-+    let (mut ch_reader, ch_writer) = tokio::io::split(channel_stream);
-+    let mut ch_writer = CountedWriter::new(ch_writer, traffic.sent.clone());
-+    let (mut tcp_reader, tcp_writer) = tokio::io::split(stream);
-+    let mut tcp_writer = CountedWriter::new(tcp_writer, traffic.received.clone());
- 
-     let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
-     let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
- 
-     tokio::select! {
-         _ = cancel.changed() => {}
+-
+-    let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
+-    let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
+-
+-    tokio::select! {
+-        _ = cancel.changed() => {}
 -        r = c2t => { if let Err(e) = r { tracing::debug!("forward channel->tcp: {}", e); } }
 -        r = t2c => { if let Err(e) = r { tracing::debug!("forward tcp->channel: {}", e); } }
-+        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "forward channel->tcp: {}", e); } }
-+        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "forward tcp->channel: {}", e); } }
++    activity.connected();
++
++    if relay_forward(channel, stream, cancel, &traffic)
++        .instrument(tracing::info_span!("destination", target_host = %target_host, target_port = target_port))
++        .await {
++        activity.completed();
      }
  }
  
-@@ -675,32 +740,36 @@
+@@ -675,32 +733,27 @@
      target_host: String,
      target_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -1369,27 +1386,25 @@
      // adds latency on top of the SSH channel's own framing.
      let _ = stream.set_nodelay(true);
  
-     let channel_stream = channel.into_stream();
+-    let channel_stream = channel.into_stream();
 -    let (mut ch_reader, mut ch_writer) = tokio::io::split(channel_stream);
 -    let (mut tcp_reader, mut tcp_writer) = tokio::io::split(stream);
-+    let (mut ch_reader, ch_writer) = tokio::io::split(channel_stream);
-+    let mut ch_writer = CountedWriter::new(ch_writer, traffic.sent.clone());
-+    let (mut tcp_reader, tcp_writer) = tokio::io::split(stream);
-+    let mut tcp_writer = CountedWriter::new(tcp_writer, traffic.received.clone());
- 
-     let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
-     let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
- 
-     tokio::select! {
-         _ = cancel.changed() => {}
+-
+-    let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
+-    let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
+-
+-    tokio::select! {
+-        _ = cancel.changed() => {}
 -        r = c2t => { if let Err(e) = r { tracing::debug!("remote forward channel->tcp: {}", e); } }
 -        r = t2c => { if let Err(e) = r { tracing::debug!("remote forward tcp->channel: {}", e); } }
-+        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "remote forward channel->tcp: {}", e); } }
-+        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "remote forward tcp->channel: {}", e); } }
++    if relay_forward(channel, stream, cancel, &traffic)
++        .instrument(tracing::info_span!("destination", target_host = %target_host, target_port = target_port))
++        .await {
++        activity.completed();
      }
  }
  
-@@ -712,8 +781,9 @@
+@@ -712,8 +765,9 @@
      handle: SharedHandle,
      listen_port: u16,
      cancel: tokio::sync::watch::Receiver<bool>,
@@ -1400,7 +1415,7 @@
          let mut cancel = cancel;
          loop {
              let (stream, addr) = tokio::select! {
-@@ -732,8 +802,9 @@
+@@ -732,8 +786,9 @@
              let _ = stream.set_nodelay(true);
              let shared = Arc::clone(&handle);
              let child_cancel = cancel.clone();
@@ -1412,7 +1427,7 @@
              });
          }
          tracing::debug!("socks5 accept loop on {} stopped", listen_port);
-@@ -822,8 +893,12 @@
+@@ -822,8 +877,12 @@
      mut stream: tokio::net::TcpStream,
      src_port: u16,
      mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -1426,7 +1441,7 @@
          Ok(d) => d,
          Err(e) => {
              tracing::debug!("socks5 negotiate failed: {}", e);
-@@ -831,7 +906,7 @@
+@@ -831,7 +890,7 @@
          }
      };
  
@@ -1435,7 +1450,7 @@
          let handle = shared.lock().await;
          handle
              .channel_open_direct_tcpip(
-@@ -840,12 +915,12 @@
+@@ -840,12 +899,12 @@
                  "127.0.0.1",
                  src_port as u32,
              )
@@ -1451,32 +1466,87 @@
              // 0x05 = connection refused / general failure.
              let _ = socks5_reply(&mut stream, 0x05).await;
              return;
-@@ -854,17 +929,20 @@
+@@ -854,17 +913,68 @@
      if socks5_reply(&mut stream, 0x00).await.is_err() {
          return;
      }
-+    activity.connected();
- 
-     let channel_stream = channel.into_stream();
+-
+-    let channel_stream = channel.into_stream();
 -    let (mut ch_reader, mut ch_writer) = tokio::io::split(channel_stream);
 -    let (mut tcp_reader, mut tcp_writer) = tokio::io::split(stream);
-+    let (mut ch_reader, ch_writer) = tokio::io::split(channel_stream);
-+    let mut ch_writer = CountedWriter::new(ch_writer, traffic.sent.clone());
-+    let (mut tcp_reader, tcp_writer) = tokio::io::split(stream);
-+    let mut tcp_writer = CountedWriter::new(tcp_writer, traffic.received.clone());
-     let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
-     let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
- 
-     tokio::select! {
-         _ = cancel.changed() => {}
+-    let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
+-    let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
+-
+-    tokio::select! {
+-        _ = cancel.changed() => {}
 -        r = c2t => { if let Err(e) = r { tracing::debug!("socks5 channel->tcp: {}", e); } }
 -        r = t2c => { if let Err(e) = r { tracing::debug!("socks5 tcp->channel: {}", e); } }
-+        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "socks5 channel->tcp: {}", e); } }
-+        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "socks5 tcp->channel: {}", e); } }
++    activity.connected();
++
++    if relay_forward(channel, stream, cancel, &traffic)
++        .instrument(tracing::info_span!("destination", target_host = %dest_host, target_port = dest_port))
++        .await {
++        activity.completed();
++    }
++}
++
++// Adapted 2026-12-01 from crates/oryxis-ssh/src/x11/bridge.rs::pump at
++// 16ad2af83b424780ff60b6420a6c20a3b30c7143 (AGPL-3.0-or-later).
++// Only the application diagnostic counters/events are added to its steady-
++// state pump; no protocol payload is inspected or logged.
++async fn relay_forward(
++    channel: russh::Channel<russh::client::Msg>,
++    stream: tokio::net::TcpStream,
++    mut cancel: tokio::sync::watch::Receiver<bool>,
++    traffic: &ForwardTraffic,
++) -> bool {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    let started = std::time::Instant::now();
++    let sent = Arc::new(AtomicU64::new(0));
++    let received = Arc::new(AtomicU64::new(0));
++    // Keep the streams whole (not split): copy_bidirectional can half-close
++    // one direction and drain the other. EOF must not discard a pending reply.
++    let mut ch = CountedWriter::new(
++        CountedWriter::new(channel.into_stream(), traffic.sent.clone()), sent.clone(),
++    );
++    let mut tcp = CountedWriter::new(
++        CountedWriter::new(stream, traffic.received.clone()), received.clone(),
++    );
++    tracing::info!(stage = "relay", "Forward stream established");
++    // Steady state: pump both directions until BOTH reach EOF.
++    // copy_bidirectional half-closes the peer's write side on each EOF
++    // (CHANNEL_EOF on SSH, TCP FIN on the local socket) and keeps draining
++    // the surviving direction. A select over two one-shot copies discards
++    // the survivor's in-flight and buffered bytes when the first one ends.
++    let result = if *cancel.borrow() {
++        None
++    } else {
++        tokio::select! {
++            biased;
++            _ = cancel.changed() => None,
++            result = tokio::io::copy_bidirectional(&mut ch, &mut tcp) => Some(result),
++        }
++    };
++    let sent_bytes = sent.load(Ordering::Relaxed);
++    let received_bytes = received.load(Ordering::Relaxed);
++    let elapsed_ms = started.elapsed().as_millis() as u64;
++    match result {
++        Some(Ok(_)) => {
++            tracing::info!(stage = "relay", end_reason = "both_eof", sent_bytes, received_bytes, elapsed_ms, "Forward stream ended");
++            true
++        }
++        Some(Err(error)) => {
++            tracing::warn!(stage = "relay", end_reason = "io_error", error_kind = ?error.kind(), %error, sent_bytes, received_bytes, elapsed_ms, "Forward stream failed");
++            false
++        }
++        None => {
++            tracing::info!(stage = "relay", end_reason = "cancelled", sent_bytes, received_bytes, elapsed_ms, "Forward stream ended");
++            false
++        }
      }
  }
  
-@@ -915,3 +993,8 @@
+@@ -915,3 +1025,8 @@
          assert_eq!(route_lookup::<u32>(&HashMap::new(), "127.0.0.1", 8080), None);
      }
  }
@@ -1542,11 +1612,13 @@
              _tasks: vec![task],
 --- a/src/engine/traffic.rs
 +++ b/src/engine/traffic.rs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,138 @@
 +// TunnelWarden addition, 2026-09-30. SPDX-License-Identifier: AGPL-3.0-or-later
 +// Passive accounting around the pinned Oryxis writers. No buffering, transport,
 +// task, cancellation or retry decisions live here.
 +// Modified 2026-11-30: passive setup/active request counters for diagnostics.
++// Modified 2026-12-01: delegate reads for full-duplex upstream pumps and count
++// relay failures/cancellation as well as unsuccessful setup.
 +use std::{
 +    io,
 +    pin::Pin,
@@ -1556,7 +1628,7 @@
 +    },
 +    task::{Context, Poll},
 +};
-+use tokio::io::AsyncWrite;
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 +
 +#[derive(Clone)]
 +pub(crate) struct ForwardTraffic {
@@ -1592,12 +1664,16 @@
 +pub(crate) struct RequestActivity {
 +    activity: Arc<Activity>,
 +    connected: bool,
++    completed: bool,
 +}
 +impl RequestActivity {
 +    pub fn connected(&mut self) {
 +        self.activity.pending.fetch_sub(1, Ordering::Relaxed);
 +        self.activity.active.fetch_add(1, Ordering::Relaxed);
 +        self.connected = true;
++    }
++    pub fn completed(&mut self) {
++        self.completed = true;
 +    }
 +}
 +impl Drop for RequestActivity {
@@ -1606,6 +1682,8 @@
 +            self.activity.active.fetch_sub(1, Ordering::Relaxed);
 +        } else {
 +            self.activity.pending.fetch_sub(1, Ordering::Relaxed);
++        }
++        if !self.completed {
 +            self.activity.unsuccessful.fetch_add(1, Ordering::Relaxed);
 +        }
 +    }
@@ -1625,6 +1703,7 @@
 +        RequestActivity {
 +            activity: self.activity.clone(),
 +            connected: false,
++            completed: false,
 +        }
 +    }
 +    pub fn bytes(&self) -> (u64, u64) {
@@ -1660,5 +1739,15 @@
 +    }
 +    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 +        Pin::new(&mut self.inner).poll_shutdown(cx)
++    }
++}
++
++impl<W: AsyncRead + Unpin> AsyncRead for CountedWriter<W> {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.inner).poll_read(cx, buf)
 +    }
 +}

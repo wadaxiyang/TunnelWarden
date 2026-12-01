@@ -4,6 +4,8 @@
 // Modified 2026-11-30: reuse SSH probes for standalone health, detect listener
 // exit, bound setup/cancel waits, and propagate diagnostic spans. Preserve
 // upstream routes, bridge byte flow, cancel watches and shared connections.
+// Modified 2026-12-01: reuse x11/bridge.rs full-duplex EOF handling;
+// record stream lifecycle without payload inspection.
 // Source: crates/oryxis-ssh/src/engine/forwarding.rs at
 // Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143.
 use super::traffic::{ForwardTraffic, CountedWriter};
@@ -715,19 +717,10 @@ pub(crate) async fn bridge_direct_tcpip(
     };
     activity.connected();
 
-    let channel_stream = channel.into_stream();
-    let (mut ch_reader, ch_writer) = tokio::io::split(channel_stream);
-    let mut ch_writer = CountedWriter::new(ch_writer, traffic.sent.clone());
-    let (mut tcp_reader, tcp_writer) = tokio::io::split(stream);
-    let mut tcp_writer = CountedWriter::new(tcp_writer, traffic.received.clone());
-
-    let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
-    let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
-
-    tokio::select! {
-        _ = cancel.changed() => {}
-        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "forward channel->tcp: {}", e); } }
-        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "forward tcp->channel: {}", e); } }
+    if relay_forward(channel, stream, cancel, &traffic)
+        .instrument(tracing::info_span!("destination", target_host = %target_host, target_port = target_port))
+        .await {
+        activity.completed();
     }
 }
 
@@ -757,19 +750,10 @@ pub(crate) async fn bridge_channel_to_target(
     // adds latency on top of the SSH channel's own framing.
     let _ = stream.set_nodelay(true);
 
-    let channel_stream = channel.into_stream();
-    let (mut ch_reader, ch_writer) = tokio::io::split(channel_stream);
-    let mut ch_writer = CountedWriter::new(ch_writer, traffic.sent.clone());
-    let (mut tcp_reader, tcp_writer) = tokio::io::split(stream);
-    let mut tcp_writer = CountedWriter::new(tcp_writer, traffic.received.clone());
-
-    let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
-    let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
-
-    tokio::select! {
-        _ = cancel.changed() => {}
-        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "remote forward channel->tcp: {}", e); } }
-        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "remote forward tcp->channel: {}", e); } }
+    if relay_forward(channel, stream, cancel, &traffic)
+        .instrument(tracing::info_span!("destination", target_host = %target_host, target_port = target_port))
+        .await {
+        activity.completed();
     }
 }
 
@@ -931,18 +915,66 @@ pub(crate) async fn bridge_socks5(
     }
     activity.connected();
 
-    let channel_stream = channel.into_stream();
-    let (mut ch_reader, ch_writer) = tokio::io::split(channel_stream);
-    let mut ch_writer = CountedWriter::new(ch_writer, traffic.sent.clone());
-    let (mut tcp_reader, tcp_writer) = tokio::io::split(stream);
-    let mut tcp_writer = CountedWriter::new(tcp_writer, traffic.received.clone());
-    let c2t = tokio::io::copy(&mut ch_reader, &mut tcp_writer);
-    let t2c = tokio::io::copy(&mut tcp_reader, &mut ch_writer);
+    if relay_forward(channel, stream, cancel, &traffic)
+        .instrument(tracing::info_span!("destination", target_host = %dest_host, target_port = dest_port))
+        .await {
+        activity.completed();
+    }
+}
 
-    tokio::select! {
-        _ = cancel.changed() => {}
-        r = c2t => { if let Err(e) = r { tracing::warn!(stage = "relay", "socks5 channel->tcp: {}", e); } }
-        r = t2c => { if let Err(e) = r { tracing::warn!(stage = "relay", "socks5 tcp->channel: {}", e); } }
+// Adapted 2026-12-01 from crates/oryxis-ssh/src/x11/bridge.rs::pump at
+// 16ad2af83b424780ff60b6420a6c20a3b30c7143 (AGPL-3.0-or-later).
+// Only the application diagnostic counters/events are added to its steady-
+// state pump; no protocol payload is inspected or logged.
+async fn relay_forward(
+    channel: russh::Channel<russh::client::Msg>,
+    stream: tokio::net::TcpStream,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    traffic: &ForwardTraffic,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let started = std::time::Instant::now();
+    let sent = Arc::new(AtomicU64::new(0));
+    let received = Arc::new(AtomicU64::new(0));
+    // Keep the streams whole (not split): copy_bidirectional can half-close
+    // one direction and drain the other. EOF must not discard a pending reply.
+    let mut ch = CountedWriter::new(
+        CountedWriter::new(channel.into_stream(), traffic.sent.clone()), sent.clone(),
+    );
+    let mut tcp = CountedWriter::new(
+        CountedWriter::new(stream, traffic.received.clone()), received.clone(),
+    );
+    tracing::info!(stage = "relay", "Forward stream established");
+    // Steady state: pump both directions until BOTH reach EOF.
+    // copy_bidirectional half-closes the peer's write side on each EOF
+    // (CHANNEL_EOF on SSH, TCP FIN on the local socket) and keeps draining
+    // the surviving direction. A select over two one-shot copies discards
+    // the survivor's in-flight and buffered bytes when the first one ends.
+    let result = if *cancel.borrow() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            result = tokio::io::copy_bidirectional(&mut ch, &mut tcp) => Some(result),
+        }
+    };
+    let sent_bytes = sent.load(Ordering::Relaxed);
+    let received_bytes = received.load(Ordering::Relaxed);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Some(Ok(_)) => {
+            tracing::info!(stage = "relay", end_reason = "both_eof", sent_bytes, received_bytes, elapsed_ms, "Forward stream ended");
+            true
+        }
+        Some(Err(error)) => {
+            tracing::warn!(stage = "relay", end_reason = "io_error", error_kind = ?error.kind(), %error, sent_bytes, received_bytes, elapsed_ms, "Forward stream failed");
+            false
+        }
+        None => {
+            tracing::info!(stage = "relay", end_reason = "cancelled", sent_bytes, received_bytes, elapsed_ms, "Forward stream ended");
+            false
+        }
     }
 }
 
