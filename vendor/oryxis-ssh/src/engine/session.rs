@@ -1,5 +1,6 @@
 // Modified 2026-09-30 for TunnelWarden: thread passive payload counters.
 // Modified 2026-11-30: callback forward uses its owning transport health.
+// Modified 2026-12-01: retain the session-owned handle for callback forwards.
 // Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143, crates/oryxis-ssh/src/engine/session.rs
 use super::*;
 
@@ -368,8 +369,8 @@ impl SshSession {
         );
         Ok(ForwardSession {
             health: None,
-                traffic,
-            handle,
+            traffic,
+            handle: ForwardHandle::Session(handle),
             cancel_tx,
             _tasks: vec![task],
             remote_bind: None,

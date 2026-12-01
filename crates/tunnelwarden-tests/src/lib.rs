@@ -437,6 +437,38 @@ async fn transient_loss_and_long_idle_do_not_reconnect_healthy_ssh() {
 }
 
 #[tokio::test]
+async fn stalled_destination_allows_probes_and_sibling_channels_on_the_same_connection() {
+    let fixture = Fixture::start().await;
+    let conn = connect(fixture.port).await.unwrap();
+    let host = Uuid::new_v4();
+    let stalled = rule(ForwardKind::Local, host, "stall").await;
+    let good = rule(ForwardKind::Local, host, "echo").await;
+    let stalled_session = conn.attach(&stalled).await.unwrap();
+    let sibling = conn.attach(&good).await.unwrap();
+
+    // Leave a channel open awaiting confirmation across the first probe.
+    elapse(10).await;
+    let _pending = TcpStream::connect(("127.0.0.1", stalled.listen_port))
+        .await
+        .unwrap();
+    elapse(10).await;
+    assert_eq!(stalled_session.activity().pending_requests, 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while conn.health().last_response_ago_seconds.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SSH probe should complete while the destination is stalled");
+    echo(good.listen_port).await;
+    assert_eq!(stalled_session.activity().pending_requests, 1);
+    assert_eq!(fixture.handles.lock().unwrap().len(), 1);
+
+    stalled_session.cancel().await;
+    sibling.cancel().await;
+}
+
+#[tokio::test]
 async fn stalled_channel_times_out_without_resetting_healthy_host_and_stop_cancels_wait() {
     let fixture = Fixture::start().await;
     let conn = connect(fixture.port).await.unwrap();

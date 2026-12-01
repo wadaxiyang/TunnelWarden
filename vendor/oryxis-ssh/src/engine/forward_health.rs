@@ -3,10 +3,11 @@
 // Adapted 2026-11-30 for TunnelWarden from engine/net_quality.rs
 // (spawn_quality_probe) and engine/transport.rs at Oryxis
 // 16ad2af83b424780ff60b6420a6c20a3b30c7143. Retain send_ping + NetQuality;
-// standalone forwards need bounded lock waits, consecutive-failure evidence,
+// standalone forwards need consecutive-failure evidence,
 // shared lifetime and a terminal unhealthy latch consumed by the app's existing
 // liveness/retry loop. No reconnect decisions or payload inspection live here.
-use super::{SshError, forwarding::SharedHandle, net_quality::NetQuality};
+// Modified 2026-12-01: probe the authenticated handle independently of channel setup.
+use super::{ClientHandler, SshError, net_quality::NetQuality};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -49,7 +50,7 @@ pub(crate) struct ForwardHealth {
 }
 
 impl ForwardHealth {
-    pub(crate) fn new(handle: SharedHandle) -> Arc<Self> {
+    pub(crate) fn new(handle: Arc<russh::client::Handle<ClientHandler>>) -> Arc<Self> {
         let id = Uuid::new_v4();
         let quality = Arc::new(NetQuality::new());
         let state = Arc::new(Mutex::new(ProbeState::default()));
@@ -61,12 +62,7 @@ impl ForwardHealth {
                 // must not manufacture three failures without three probes.
                 tokio::time::sleep(FORWARD_PROBE_INTERVAL).await;
                 let start = Instant::now();
-                let mut phase = "ssh_lock";
-                let outcome = tokio::time::timeout(FORWARD_PROBE_TIMEOUT, async {
-                    let handle = handle.lock().await;
-                    phase = "ssh_ping";
-                    handle.send_ping().await
-                }).await;
+                let outcome = tokio::time::timeout(FORWARD_PROBE_TIMEOUT, handle.send_ping()).await;
                 let mut state = task_state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.terminal_error.is_some() { return; }
                 match outcome {
@@ -85,9 +81,9 @@ impl ForwardHealth {
                         let closed = matches!(&result, Ok(Err(_)));
                         let reason = match result {
                             Ok(Err(e)) => format!("SSH probe failed: {e}"),
-                            _ => format!("{phase} timed out after {}s", FORWARD_PROBE_TIMEOUT.as_secs()),
+                            _ => format!("ssh_ping timed out after {}s", FORWARD_PROBE_TIMEOUT.as_secs()),
                         };
-                        tracing::warn!(stage = phase, consecutive_failures = state.failures, error = %reason, "SSH health probe failed");
+                        tracing::warn!(stage = "ssh_ping", consecutive_failures = state.failures, error = %reason, "SSH health probe failed");
                         state.last_error = Some(reason.clone());
                         if closed || state.failures >= FORWARD_FAILURE_LIMIT {
                             state.terminal_error = Some(reason);

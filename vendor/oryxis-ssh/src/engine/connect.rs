@@ -1,5 +1,6 @@
 // Modified 2026-09-30 for TunnelWarden: thread passive payload counters.
 // Modified 2026-11-30: standalone connection health and phase diagnostics.
+// Modified 2026-12-01: share the authenticated standalone handle directly.
 // Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143, crates/oryxis-ssh/src/engine/connect.rs
 use super::*;
 
@@ -298,7 +299,7 @@ impl SshEngine {
             ForwardSession {
                 health: None,
                 traffic,
-                handle: shared,
+                handle: ForwardHandle::Session(shared),
                 cancel_tx,
                 _tasks: vec![task],
                 remote_bind: None,
@@ -339,7 +340,7 @@ impl SshEngine {
             .instrument(tracing::info_span!("authentication", stage = "authentication")).await
             .map_err(|e| { tracing::error!(stage = "authentication", error = %e, "SSH authentication failed"); e })?;
         tracing::info!(stage = "authentication", elapsed_ms = start.elapsed().as_millis() as u64, "SSH authenticated");
-        let handle = Arc::new(tokio::sync::Mutex::new(handle.0));
+        let handle = Arc::new(handle.0);
         let health = super::forward_health::ForwardHealth::new(Arc::clone(&handle));
         Ok(ForwardConn {
             handle,

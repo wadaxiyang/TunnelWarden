@@ -77,3 +77,12 @@ streams. Unsuccessful counts now include relay errors/cancellation as well
 as setup failures. Real SSH regressions cover half-close in all three modes,
 remote large uploads with streaming replies and concurrent requests, and
 unchanged passive byte accounting. The pinned SHA is unchanged.
+
+## 2026-12-01: independent requests on shared standalone connections
+
+After authentication, `engine/connect.rs` shares the standalone russh client
+handle directly. In `engine/forward_health.rs` and `engine/forwarding.rs`,
+the probe, channel opens and remote bind requests can now await their own SSH
+replies concurrently. Previously a slow channel open held the handle mutex,
+consuming the probe deadline and delaying other rules on that host.
+Session-owned callback forwards in `engine/session.rs` retain the upstream lock.

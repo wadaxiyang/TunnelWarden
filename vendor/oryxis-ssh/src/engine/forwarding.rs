@@ -6,6 +6,8 @@
 // upstream routes, bridge byte flow, cancel watches and shared connections.
 // Modified 2026-12-01: reuse x11/bridge.rs full-duplex EOF handling;
 // record stream lifecycle without payload inspection.
+// Modified 2026-12-01: allow independent requests on authenticated standalone
+// handles so a slow destination cannot block its siblings or the SSH probe.
 // Source: crates/oryxis-ssh/src/engine/forwarding.rs at
 // Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143.
 use super::traffic::{ForwardTraffic, CountedWriter};
@@ -22,6 +24,39 @@ use tracing::Instrument;
 pub struct SshHandle(pub(crate) client::Handle<ClientHandler>);
 
 pub(crate) type SharedHandle = Arc<tokio::sync::Mutex<client::Handle<ClientHandler>>>;
+
+#[derive(Clone)]
+pub(crate) enum ForwardHandle {
+    Standalone(Arc<client::Handle<ClientHandler>>),
+    // Session-owned callback forwards share the upstream session's mutex.
+    Session(SharedHandle),
+}
+
+impl ForwardHandle {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Standalone(handle) => handle.is_closed(),
+            Self::Session(shared) => shared.try_lock().is_ok_and(|h| h.is_closed()),
+        }
+    }
+
+    async fn open_direct(
+        &self,
+        host: &str,
+        port: u16,
+        src_port: u16,
+    ) -> Result<russh::Channel<client::Msg>, SshError> {
+        let guard;
+        let handle = match self {
+            Self::Standalone(handle) => handle.as_ref(),
+            Self::Session(shared) => {
+                guard = shared.lock().await;
+                &*guard
+            }
+        };
+        Ok(handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", u32::from(src_port)).await?)
+    }
+}
 
 /// The routing table proper: (bind address, bind port) as requested via
 /// `tcpip_forward` -> the drain of the `-R` rule that owns that
@@ -172,7 +207,7 @@ pub(crate) fn spawn_port_forward_tasks(
 pub struct ForwardSession {
     pub(crate) health: Option<Arc<ForwardHealth>>,
     pub(crate) traffic: ForwardTraffic,
-    pub(crate) handle: SharedHandle,
+    pub(crate) handle: ForwardHandle,
     // `Arc` so an internal watcher (the RDP/VNC auto-close task) can hold a
     // second handle able to fire cancellation, alongside the owner's
     // `cancel()`. A `watch::Sender` is single-producer and not `Clone`, so
@@ -203,14 +238,10 @@ impl ForwardSession {
         if let Some(reason) = self.health().and_then(|h| h.terminal_error) { return Some(reason); }
         if self.is_cancelled() { return Some("Forward was cancelled".into()); }
         if self._tasks.iter().any(|task| task.is_finished()) { return Some("Forward listener task exited".into()); }
-        match self.handle.try_lock() {
-            Ok(h) if h.is_closed() => Some("SSH connection closed".into()),
-            _ => None,
-        }
+        self.handle.is_closed().then(|| "SSH connection closed".into())
     }
 
-    /// A busy lock alone proves nothing; the independent bounded SSH probe
-    /// decides liveness while a channel-open owns the handle.
+    /// Check the transport, shared probe and listener without waiting for I/O.
     pub fn is_alive(&self) -> bool {
         self.failure_reason().is_none()
     }
@@ -220,11 +251,11 @@ impl ForwardSession {
     pub async fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
         self.remove_remote_route();
-        if let Some((host, port)) = &self.remote_bind {
-            let result = tokio::time::timeout(FORWARD_OPERATION_TIMEOUT, async {
-                let handle = self.handle.lock().await;
-                handle.cancel_tcpip_forward(host.clone(), *port as u32).await
-            }).await;
+        if let (ForwardHandle::Standalone(handle), Some((host, port))) = (&self.handle, &self.remote_bind) {
+            let result = tokio::time::timeout(
+                FORWARD_OPERATION_TIMEOUT,
+                handle.cancel_tcpip_forward(host.clone(), *port as u32),
+            ).await;
             if !matches!(result, Ok(Ok(()))) {
                 // The server bind may still exist. Retire the shared transport
                 // rather than reuse an ambiguous remote-forward registration.
@@ -291,21 +322,15 @@ impl Drop for ForwardSession {
 #[derive(Clone)]
 pub struct ForwardConn {
     pub(crate) health: Arc<ForwardHealth>,
-    pub(crate) handle: SharedHandle,
+    pub(crate) handle: Arc<client::Handle<ClientHandler>>,
     pub(crate) remote_routes: RemoteRouteMap,
 }
 
 impl ForwardConn {
     pub fn health(&self) -> ForwardHealthSnapshot { self.health.snapshot() }
-    /// Whether the underlying SSH connection is still up. Keep the upstream
-    /// non-blocking handle check; a busy lock is provisionally alive only
-    /// while the independent bounded health probe has not declared failure.
+    /// Whether the SSH transport is open and its probe still considers it live.
     pub fn is_alive(&self) -> bool {
-        if self.health.snapshot().terminal_error.is_some() { return false; }
-        match self.handle.try_lock() {
-            Ok(h) => !h.is_closed(),
-            Err(_) => true,
-        }
+        !self.handle.is_closed() && self.health.snapshot().terminal_error.is_none()
     }
 
     /// Attach one rule to this connection: bind its local listener
@@ -325,7 +350,7 @@ impl ForwardConn {
                     bind_forward_listener(&rule.listen_host, rule.listen_port).await?;
                 let task = spawn_local_forward_task(
                     listener,
-                    Arc::clone(&self.handle),
+                    ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     rule.target_host.clone(),
                     rule.target_port,
                     rule.listen_port,
@@ -339,7 +364,7 @@ impl ForwardConn {
                 Ok(ForwardSession {
                     health: Some(self.health.clone()),
                     traffic,
-                    handle: Arc::clone(&self.handle),
+                    handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     cancel_tx,
                     _tasks: vec![task],
                     remote_bind: None,
@@ -365,12 +390,10 @@ impl ForwardConn {
                 // Ask the server to listen on `listen_host:listen_port` and
                 // tunnel inbound connections back to us. A denied request
                 // (e.g. `AllowTcpForwarding no`) fails the toggle.
-                let requested = {
-                    tokio::time::timeout(FORWARD_OPERATION_TIMEOUT, async {
-                        let h = self.handle.lock().await;
-                        h.tcpip_forward(rule.listen_host.clone(), rule.listen_port as u32).await
-                    }).await
-                };
+                let requested = tokio::time::timeout(
+                    FORWARD_OPERATION_TIMEOUT,
+                    self.handle.tcpip_forward(rule.listen_host.clone(), rule.listen_port as u32),
+                ).await;
                 if !matches!(requested, Ok(Ok(_))) {
                     lock_routes(&self.remote_routes).remove(&key);
                     if requested.is_err() {
@@ -412,7 +435,7 @@ impl ForwardConn {
                 Ok(ForwardSession {
                     health: Some(self.health.clone()),
                     traffic,
-                    handle: Arc::clone(&self.handle),
+                    handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     cancel_tx,
                     _tasks: vec![task],
                     remote_bind: Some(key.clone()),
@@ -424,7 +447,7 @@ impl ForwardConn {
                     bind_forward_listener(&rule.listen_host, rule.listen_port).await?;
                 let task = spawn_dynamic_forward_task(
                     listener,
-                    Arc::clone(&self.handle),
+                    ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     rule.listen_port,
                     cancel_rx,
                     traffic.clone(),
@@ -436,7 +459,7 @@ impl ForwardConn {
                 Ok(ForwardSession {
                     health: Some(self.health.clone()),
                     traffic,
-                    handle: Arc::clone(&self.handle),
+                    handle: ForwardHandle::Standalone(Arc::clone(&self.handle)),
                     cancel_tx,
                     _tasks: vec![task],
                     remote_bind: None,
@@ -481,7 +504,7 @@ pub(crate) async fn bind_forward_listener(
 /// and bridges bytes until either side closes or cancellation fires.
 pub(crate) fn spawn_local_forward_task(
     listener: tokio::net::TcpListener,
-    handle: SharedHandle,
+    handle: ForwardHandle,
     target_host: String,
     target_port: u16,
     listen_port: u16,
@@ -506,7 +529,7 @@ pub(crate) fn spawn_local_forward_task(
             // Nagle only delays their small writes into the tunnel.
             let _ = stream.set_nodelay(true);
 
-            let shared = Arc::clone(&handle);
+            let shared = handle.clone();
             let target_host = target_host.clone();
             let child_cancel = cancel.clone();
             let traffic = traffic.clone();
@@ -666,7 +689,7 @@ pub(crate) fn spawn_autoclose_local_forward_task(
             ever_used.store(true, Ordering::SeqCst);
             let _ = wake_tx.send(0);
 
-            let shared = Arc::clone(&handle);
+            let shared = ForwardHandle::Session(Arc::clone(&handle));
             let target_host = target_host.clone();
             let child_cancel = cancel.clone();
             let traffic = traffic.clone();
@@ -688,7 +711,7 @@ pub(crate) fn spawn_autoclose_local_forward_task(
 /// Open a `direct-tcpip` channel to `target_host:target_port` and pump bytes
 /// between it and `stream`, stopping on EOF, error, or cancellation.
 pub(crate) async fn bridge_direct_tcpip(
-    shared: SharedHandle,
+    shared: ForwardHandle,
     stream: tokio::net::TcpStream,
     target_host: String,
     target_port: u16,
@@ -697,17 +720,8 @@ pub(crate) async fn bridge_direct_tcpip(
     traffic: ForwardTraffic,
 ) {
     let mut activity = traffic.request();
-    let channel = forward_operation("channel_open", &mut cancel, async {
-        let handle = shared.lock().await;
-        handle
-            .channel_open_direct_tcpip(
-                target_host.clone(),
-                target_port as u32,
-                "127.0.0.1",
-                src_port as u32,
-            )
-            .await.map_err(SshError::from)
-    }).instrument(tracing::info_span!("destination", target_host = %target_host, target_port)).await;
+    let channel = forward_operation("channel_open", &mut cancel, shared.open_direct(&target_host, target_port, src_port))
+        .instrument(tracing::info_span!("destination", target_host = %target_host, target_port)).await;
     let channel = match channel {
             Ok(ch) => ch,
             Err(e) => {
@@ -762,7 +776,7 @@ pub(crate) async fn bridge_channel_to_target(
 /// target and gets its own `direct-tcpip` channel through the SSH session.
 pub(crate) fn spawn_dynamic_forward_task(
     listener: tokio::net::TcpListener,
-    handle: SharedHandle,
+    handle: ForwardHandle,
     listen_port: u16,
     cancel: tokio::sync::watch::Receiver<bool>,
     traffic: ForwardTraffic,
@@ -784,7 +798,7 @@ pub(crate) fn spawn_dynamic_forward_task(
             // Same rationale as the -L accepts: the dynamic forward
             // carries interactive client traffic.
             let _ = stream.set_nodelay(true);
-            let shared = Arc::clone(&handle);
+            let shared = handle.clone();
             let child_cancel = cancel.clone();
             let traffic = traffic.clone();
             spawn_forward(async move {
@@ -873,7 +887,7 @@ pub(crate) async fn socks5_negotiate(
 /// Handle one SOCKS5 client: negotiate the target, open a `direct-tcpip`
 /// channel to it, reply, then relay bytes until EOF / error / cancellation.
 pub(crate) async fn bridge_socks5(
-    shared: SharedHandle,
+    shared: ForwardHandle,
     mut stream: tokio::net::TcpStream,
     src_port: u16,
     mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -890,17 +904,8 @@ pub(crate) async fn bridge_socks5(
         }
     };
 
-    let channel = forward_operation("channel_open", &mut cancel, async {
-        let handle = shared.lock().await;
-        handle
-            .channel_open_direct_tcpip(
-                dest_host.clone(),
-                dest_port as u32,
-                "127.0.0.1",
-                src_port as u32,
-            )
-            .await.map_err(SshError::from)
-    }).instrument(tracing::info_span!("destination", target_host = %dest_host, target_port = dest_port)).await;
+    let channel = forward_operation("channel_open", &mut cancel, shared.open_direct(&dest_host, dest_port, src_port))
+        .instrument(tracing::info_span!("destination", target_host = %dest_host, target_port = dest_port)).await;
     let channel = match channel {
         Ok(c) => c,
         Err(e) => {
