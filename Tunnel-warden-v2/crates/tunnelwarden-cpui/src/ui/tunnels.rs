@@ -6,14 +6,14 @@ use super::{
 };
 use crate::bridge::DeleteKind;
 use crate::platform::tray_view::can_stop;
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Scrollbar, Style, Ui};
 use oryxis_core::models::port_forward_rule::ForwardKind;
 use tunnelwarden_core::dto::TunnelStatus;
 
 pub fn render(app: &mut TunnelWardenApp, ui: &mut Ui<'_>) {
     let title = app.t("Tunnels");
     let subtitle = app.t("Your connections, kept within reach.");
-    let new_label = app.t("+ New tunnel");
+    let new_label = app.t("New tunnel");
     let has_hosts = !app.hosts.is_empty();
 
     // Header
@@ -130,7 +130,7 @@ pub fn render(app: &mut TunnelWardenApp, ui: &mut Ui<'_>) {
     let mut action_cmd: Option<(uuid::Uuid, &'static str)> = None;
 
     let theme = ui.theme();
-    ui.scroll().fill().children(|ui| {
+    ui.scroll().fill().scrollbar(Scrollbar::Never).children(|ui| {
         ui.column().w_fill().gap(10).pr(6).children(|ui| {
             for t in &visible {
                 let host = app.host_by_id(t.host_id).cloned();

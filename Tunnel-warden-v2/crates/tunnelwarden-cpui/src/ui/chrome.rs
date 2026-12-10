@@ -52,20 +52,14 @@ pub fn title_bar(app: &TunnelWardenApp, ui: &mut Ui<'_>) {
     let font = resolve_font_size(app.settings.font_size, ui.scale_factor());
     let icons = resolve_icon_scale(app.settings.icon_scale_pct, ui.scale_factor());
     let icon_px = ui.theme().text_size(font + 2.0) * icons;
-    let bar_h = (icon_px + 22.0).clamp(40.0, 72.0);
+    let bar_h = (icon_px + 16.0).clamp(36.0, 48.0);
     let theme = ui.theme();
-    let title_color = if ui.window_focused() {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-    let accent = theme.accent;
+    let background = theme.background;
     let fg = theme.foreground;
     let muted = theme.muted;
     let danger = theme.danger;
     let maximized = ui.window_maximized();
 
-    let menu_tip = app.t("Window menu");
     let min_tip = app.t("Minimize");
     let max_tip = if maximized {
         app.t("Restore")
@@ -79,35 +73,17 @@ pub fn title_bar(app: &TunnelWardenApp, ui: &mut Ui<'_>) {
         IconName::WindowMaximize
     };
 
-    let mut menu_at = None;
     let mut minimize = false;
     let mut toggle_max = false;
     let mut close = false;
 
-    ui.column().w_fill().children(|ui| {
-        ui.row().w_fill().h(bar_h).items_center().children(|ui| {
-            let ((), menu) = caption(ui, icon_px, bar_h, muted, |ui| {
-                ui.icon(IconName::ArrowLeftRight)
-                    .size(icon_px)
-                    .text_color(accent);
-            });
-            ui.tooltip(&menu, &menu_tip);
-            if menu.clicked() {
-                let at = menu.rect();
-                menu_at = Some((at.x, at.bottom()));
-            }
-
-            ui.row()
-                .w_fill()
-                .h_fill()
-                .items_center()
-                .px(4)
-                .drag_window()
-                .children(|ui| {
-                    ui.text("TunnelWarden")
-                        .font_semibold()
-                        .text_color(title_color);
-                });
+    ui.row()
+        .w_fill()
+        .h(bar_h)
+        .items_center()
+        .bg(background)
+        .children(|ui| {
+            ui.row().w_fill().h_fill().drag_window().children(|_| {});
 
             let ((), min_btn) = caption(ui, icon_px, bar_h, muted, |ui| {
                 ui.icon(IconName::Minus).size(icon_px);
@@ -127,12 +103,7 @@ pub fn title_bar(app: &TunnelWardenApp, ui: &mut Ui<'_>) {
             ui.tooltip(&close_btn, &close_tip);
             close = close_btn.clicked();
         });
-        ui.separator();
-    });
 
-    if let Some((x, y)) = menu_at {
-        ui.show_window_menu(x, y);
-    }
     if minimize {
         ui.minimize_window();
     }

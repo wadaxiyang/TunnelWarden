@@ -739,6 +739,7 @@ impl TunnelWardenApp {
                         .items_center()
                         .px(6)
                         .py(4)
+                        .drag_window()
                         .children(|ui| {
                             let mark = ui.theme().font_size + 14.0;
                             let accent = ui.theme().accent;
@@ -865,8 +866,8 @@ impl App for TunnelWardenApp {
         let background = ui.theme().background;
         let shutting_down = self.shutting_down;
         ui.column().fill().bg(background).children(|ui| {
-            chrome::title_bar(self, ui);
             if shutting_down {
+                chrome::title_bar(self, ui);
                 let msg = self.t("Working…");
                 ui.column()
                     .fill()
@@ -884,31 +885,41 @@ impl App for TunnelWardenApp {
                 self.render_sidebar(ui);
                 ui.vertical_separator();
 
-                ui.column().fill().p(24).gap(16).children(|ui| {
-                    // Global error banner (when no modal owns the error)
-                    if !self.error.is_empty()
-                        && self.deletion.is_none()
-                        && self.host_key_prompts.is_empty()
-                    {
-                        let err_text = self.t(&self.error);
-                        if ui.alert(&err_text).danger().closable().closed() {
-                            self.error.clear();
-                        }
-                    }
-
-                    match self.page {
-                        Page::Tunnels => {
-                            if let Some(detail_id) = self.detail_id {
-                                tunnel_details::render(self, ui, detail_id);
-                            } else {
-                                tunnels::render(self, ui);
+                let page_bg = ui.theme().background;
+                ui.column().fill().bg(page_bg).children(|ui| {
+                    chrome::title_bar(self, ui);
+                    ui.column()
+                        .fill()
+                        .px(24)
+                        .pb(24)
+                        .pt(4)
+                        .gap(16)
+                        .children(|ui| {
+                            // Global error banner (when no modal owns the error)
+                            if !self.error.is_empty()
+                                && self.deletion.is_none()
+                                && self.host_key_prompts.is_empty()
+                            {
+                                let err_text = self.t(&self.error);
+                                if ui.alert(&err_text).danger().closable().closed() {
+                                    self.error.clear();
+                                }
                             }
-                        }
-                        Page::Hosts => hosts::render(self, ui),
-                        Page::Logs => logs::render(self, ui),
-                        Page::Settings => settings::render(self, ui),
-                        Page::About => about::render(self, ui),
-                    }
+
+                            match self.page {
+                                Page::Tunnels => {
+                                    if let Some(detail_id) = self.detail_id {
+                                        tunnel_details::render(self, ui, detail_id);
+                                    } else {
+                                        tunnels::render(self, ui);
+                                    }
+                                }
+                                Page::Hosts => hosts::render(self, ui),
+                                Page::Logs => logs::render(self, ui),
+                                Page::Settings => settings::render(self, ui),
+                                Page::About => about::render(self, ui),
+                            }
+                        });
                 });
             });
         });
