@@ -5,9 +5,12 @@ target/
 .DS_Store
 *.log
 src-tauri/gen/
+**/src-tauri/gen/
 # Generated mobile icon variants are outside the Windows release scope.
 src-tauri/icons/android/
 src-tauri/icons/ios/
+**/src-tauri/icons/android/
+**/src-tauri/icons/ios/
 __pycache__/
 THIRD_PARTY_LICENSES.txt
 release-assets/

@@ -1,0 +1,102 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,7 +1,10 @@
++# Modified 2026-12-01 for TunnelWarden. Source: crates/oryxis-vault/Cargo.toml
++# at Oryxis 16ad2af83b424780ff60b6420a6c20a3b30c7143.
+ [package]
+ name = "oryxis-vault"
+ version = "0.1.0"
+ edition = "2024"
++license = "AGPL-3.0-or-later"
+ 
+ [dependencies]
+ oryxis-core = { workspace = true }
+@@ -36,7 +39,7 @@
+ # collapses the duplicate 0.6 copy (and its rsa 0.9 / p256 0.13 tails)
+ # down to a single crypto stack across the workspace. russh pins the exact
+ # release candidate, so this pin moves in lockstep with a russh bump.
+-ssh-key = { version = "=0.7.0-rc.11", features = ["ed25519", "std", "rand_core", "encryption", "rsa", "p256", "p384", "p521"] }
++ssh-key = { version = "=0.7.0-rc.12", features = ["ed25519", "std", "rand_core", "encryption", "rsa", "p256", "p384", "p521"] }
+ rsa = "0.10.0-rc.18"
+ p256 = { version = "0.14.0-rc.9", features = ["ecdsa", "pkcs8", "pem"] }
+ p384 = { version = "0.14.0-rc.9", features = ["ecdsa", "pkcs8", "pem"] }
+@@ -60,3 +63,18 @@
+ 
+ [dev-dependencies]
+ tempfile = "3"
++
++[workspace]
++
++[workspace.dependencies]
++oryxis-core = { git = "https://github.com/wilsonglasser/oryxis.git", rev = "16ad2af83b424780ff60b6420a6c20a3b30c7143", package = "oryxis-core" }
++rusqlite = { version = "0.32", features = ["bundled"] }
++argon2 = "=0.6.0"
++chacha20poly1305 = { version = "0.11", features = ["rand_core"] }
++serde = { version = "1", features = ["derive"] }
++serde_json = "1"
++tracing = "0.1"
++thiserror = "2"
++zeroize = "1"
++uuid = { version = "1", features = ["v4", "serde"] }
++chrono = { version = "0.4", features = ["serde"] }
+--- a/src/keygen/pem.rs
++++ b/src/keygen/pem.rs
+@@ -1,3 +1,5 @@
++// Modified 2026-12-01 for TunnelWarden: use the rsa 0.10 private-key type name.
++// Source: crates/oryxis-vault/src/keygen/pem.rs at 16ad2af83b424780ff60b6420a6c20a3b30c7143.
+ use ssh_key::PrivateKey;
+ 
+ use crate::store::VaultError;
+@@ -390,7 +392,7 @@
+ 
+     // PKCS#1 RSA: "BEGIN RSA PRIVATE KEY"
+     if pem.contains("BEGIN RSA PRIVATE KEY") {
+-        let rsa_key = rsa::RsaPrivateKey::from_pkcs1_pem(pem)
++        let rsa_key = rsa::PrivateKey::from_pkcs1_pem(pem)
+             .map_err(|e| VaultError::Crypto(format!("PKCS#1 parse error: {}", e)))?;
+         let keypair = ssh_key::private::RsaKeypair::try_from(rsa_key)
+             .map_err(|e| VaultError::Crypto(format!("RSA key conversion error: {}", e)))?;
+@@ -415,7 +417,7 @@
+ 
+     // PKCS#8: "BEGIN PRIVATE KEY" (RSA, EC, or Ed25519).
+     if pem.contains("BEGIN PRIVATE KEY") {
+-        if let Ok(rsa_key) = rsa::RsaPrivateKey::from_pkcs8_pem(pem) {
++        if let Ok(rsa_key) = rsa::PrivateKey::from_pkcs8_pem(pem) {
+             let keypair = ssh_key::private::RsaKeypair::try_from(rsa_key)
+                 .map_err(|e| VaultError::Crypto(format!("RSA key conversion error: {}", e)))?;
+             return Ok(PrivateKey::from(keypair));
+@@ -563,7 +565,7 @@
+ 
+         // Fresh 1024-bit RSA key, no embedded secret. 1024 keeps the test
+         // fast; the path under test is format/KDF, not key strength.
+-        let rsa_key = rsa::RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap();
++        let rsa_key = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
+         let want_fp = parse(&rsa_key.to_pkcs1_pem(LineEnding::LF).unwrap(), None)
+             .unwrap()
+             .fingerprint(ssh_key::HashAlg::Sha256)
+@@ -626,7 +628,7 @@
+         use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
+         use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+ 
+-        let rsa_key = rsa::RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap();
++        let rsa_key = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
+         let want_fp = parse(&rsa_key.to_pkcs1_pem(LineEnding::LF).unwrap(), None)
+             .unwrap()
+             .fingerprint(ssh_key::HashAlg::Sha256)
+--- a/tests/ppk_real_fixtures.rs
++++ b/tests/ppk_real_fixtures.rs
+@@ -1,3 +1,5 @@
++// Modified 2026-12-01 for TunnelWarden: use the rsa 0.10 private-key type name.
++// Source: crates/oryxis-vault/tests/ppk_real_fixtures.rs at 16ad2af83b424780ff60b6420a6c20a3b30c7143.
+ //! End-to-end tests for the PPK parser against fixtures emitted by
+ //! the real `puttygen` binary. Sourced from philr/putty-key under MIT
+ //! (see `tests/fixtures/ppk/LICENSE-MIT`).
+@@ -24,7 +26,7 @@
+     // PKCS#1 RSA
+     if pem.contains("BEGIN RSA PRIVATE KEY") {
+         use rsa::pkcs1::DecodeRsaPrivateKey;
+-        let rsa = rsa::RsaPrivateKey::from_pkcs1_pem(&pem).expect("PKCS#1 parse");
++        let rsa = rsa::PrivateKey::from_pkcs1_pem(&pem).expect("PKCS#1 parse");
+         let kp = ssh_key::private::RsaKeypair::try_from(rsa).expect("RSA convert");
+         return PrivateKey::from(kp)
+             .public_key()

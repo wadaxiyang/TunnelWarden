@@ -1,0 +1,41 @@
+[package]
+name = "tunnelwarden-cpui"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tunnelwarden"
+path = "src/main.rs"
+
+[dependencies]
+tunnelwarden-core = { path = "../tunnelwarden-core" }
+oryxis-core.workspace = true
+cpui = "0.2.1"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+open = "5"
+png = "0.17"
+tray-icon = "0.21"
+muda = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
