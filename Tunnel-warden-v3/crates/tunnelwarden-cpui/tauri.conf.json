@@ -1,0 +1,30 @@
+{
+  "productName": "TunnelWarden",
+  "mainBinaryName": "tunnelwarden-tauri",
+  "identifier": "dev.tunnelwarden.app",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "publisher": "TunnelWarden contributors",
+    "shortDescription": "Desktop SSH tunnel manager powered by Oryxis",
+    "license": "AGPL-3.0-or-later",
+    "licenseFile": "../../LICENSE",
+    "icon": ["assets/icon.ico", "assets/icon.png"],
+    "resources": {
+      "../../LICENSE": "LICENSE",
+      "../../NOTICE.ORYXIS": "NOTICE.ORYXIS",
+      "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt",
+      "../../README.md": "README.md",
+      "../../README_zh.md": "README_zh.md"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "skip" },
+      "nsis": { "installMode": "currentUser", "installerIcon": "assets/icon.ico" },
+      "wix": {
+        "language": "en-US",
+        "upgradeCode": "c80ec6bf-ac8f-509e-8e1f-659e4ff57dd7"
+      }
+    }
+  }
+}

@@ -1,0 +1,70 @@
+name: Windows Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Tunnel-warden-v3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Tunnel-warden-v3/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Check release version and install dependencies
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE) { throw 'Toolchain installation failed' }
+          rustup default 1.94.1
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'tunnelwarden-cpui').version
+          if (!$version -or "v$version" -cne $env:GITHUB_REF_NAME) { throw 'Tag and CPUI version differ' }
+          npm ci
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: Tunnel-warden-v3
+      - name: Run workspace checks
+        run: ./scripts/check.ps1
+      - name: Build NSIS and MSI installers
+        run: npm run bundle
+      - name: Verify NSIS installation on the disposable runner
+        run: |
+          $setup = Get-Item "../release-assets/$env:GITHUB_REF_NAME/*-setup.exe"
+          $install = Start-Process $setup.FullName -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode) { throw 'NSIS installation failed' }
+          $dir = Join-Path $env:LOCALAPPDATA TunnelWarden
+          $installed = Get-FileHash "$dir/tunnelwarden-tauri.exe"
+          if ($installed.Hash -ne (Get-FileHash target/release/tunnelwarden.exe).Hash) { throw 'Wrong installed binary' }
+          $remove = Start-Process "$dir/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($remove.ExitCode) { throw 'NSIS uninstall failed' }
+      - name: Publish the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = (Resolve-Path "../release-assets/$tag").Path
+          git -C .. archive --format=zip "--output=$assets/TunnelWarden_${tag}_source.zip" HEAD:Tunnel-warden-v3
+          if ($LASTEXITCODE) { throw 'Source archive failed' }
+          Copy-Item LICENSE,NOTICE.ORYXIS,THIRD_PARTY_NOTICES.md,THIRD_PARTY_LICENSES.txt -Destination $assets
+          Get-ChildItem $assets -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content "$assets/SHA256SUMS.txt" -Encoding utf8NoBOM
+          $files = (Get-ChildItem $assets -File).FullName
+          $notes = "../.github/releases/$tag.md"
+          $notesArgs = @('--generate-notes')
+          if (Test-Path -LiteralPath $notes) { $notesArgs = @('--notes-file', $notes) }
+          gh release create $tag --verify-tag --title "TunnelWarden $tag" @notesArgs @files

@@ -96,7 +96,7 @@ enabling automatic test discovery for the fork's integration tests.
 
 ## CPUI desktop UI framework (2026-12-10)
 
-TunnelWarden v2 (`crates/tunnelwarden-cpui`) renders its desktop interface using
+TunnelWarden v3 (`crates/tunnelwarden-cpui`) renders its desktop interface using
 `cpui` (`https://github.com/DEEIX-AI/cpui`, Apache-2.0) and uses `tray-icon` /
 `muda` (MIT OR Apache-2.0) for the Windows system tray. No SSH, forwarding,
 reconnect, or channel lifecycle logic lives in `crates/tunnelwarden-cpui`.

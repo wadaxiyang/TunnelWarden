@@ -1,4 +1,4 @@
-//! TunnelWarden v2 — native CPU-rendered desktop SSH tunnel manager (CPUI + Oryxis).
+//! TunnelWarden v3 — native CPU-rendered desktop SSH tunnel manager (CPUI + Oryxis).
 //!
 //! No SSH, forwarding, reconnect, or channel lifecycle lives in this crate;
 //! all networking comes from `tunnelwarden-core` and the pinned Oryxis engine.
